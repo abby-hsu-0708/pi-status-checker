@@ -256,6 +256,10 @@
           <input id="stopDateInput" type="date" value="2026-12-01" />
         </div>
         <div class="field">
+          <label for="effDateInput">價格公告日（MAT/MEU統一）</label>
+          <input id="effDateInput" type="date" value="2026-12-01" />
+        </div>
+        <div class="field">
           <label for="newPriceDateInput">新價格生效日（含）</label>
           <input id="newPriceDateInput" type="date" value="2027-02-01" />
         </div>
@@ -742,11 +746,11 @@
 
     function evaluateLinePriceRule(params) {
       const {
-        rbu, orderDate, pricingDate, needDate, confirmDate,
+        orderDate, pricingDate, needDate, confirmDate,
         hasQuotation, quoteValidDate,
-        matEffDate, meuEffDate, newPriceDate, cutoffShipDate, quoteSafeDate,
+        effDate, newPriceDate, cutoffShipDate, quoteSafeDate,
       } = params;
-      const effDate = rbu === "MEU" ? meuEffDate : matEffDate;
+      const effStr = effDate.replace(/-/g, "/");
       const newPriceStr = newPriceDate.replace(/-/g, "/");
       const cutoffStr = cutoffShipDate.replace(/-/g, "/");
       const safeStr = quoteSafeDate.replace(/-/g, "/");
@@ -756,10 +760,7 @@
       const isPendingConfirm = !isShipOverdue && !confirmDate;
 
       if (orderDate && orderDate < effDate) {
-        if (rbu === "MEU" && orderDate >= matEffDate) {
-          return { action: ACTION_KEEP_OLD, desc: "0. MEU 寬限期入單（維持舊價）" };
-        }
-        return { action: ACTION_KEEP_OLD, desc: "0. 生效日前入單（維持舊價）" };
+        return { action: ACTION_KEEP_OLD, desc: `0. ${effStr} 前入單（維持舊價）` };
       }
 
       if (hasQuotation) {
@@ -813,8 +814,7 @@
     function analyzeData(parsed, cfg) {
       const { headers, rows, sheetName } = parsed;
       const stopDate = cfg.stopDate ? normalizeIsoDate(cfg.stopDate) : "";
-      const matEffDate = normalizeIsoDate(cfg.matEffDate || "2026-12-01") || "2026-12-01";
-      const meuEffDate = normalizeIsoDate(cfg.meuEffDate || "2026-12-05") || "2026-12-05";
+      const effDate = normalizeIsoDate(cfg.effDate || "2026-12-01") || "2026-12-01";
       const newPriceDate = normalizeIsoDate(cfg.newPriceDate || "2027-02-01") || "2027-02-01";
       const cutoffShipDate = normalizeIsoDate(cfg.cutoffShipDate || "2027-06-30") || "2027-06-30";
       const quoteSafeDate = normalizeIsoDate(cfg.quoteSafeDate || "2027-03-01") || "2027-03-01";
@@ -850,15 +850,13 @@
         const quoteValidIso = normalizeIsoDate(row["Quotation Valid to"]);
 
         const priceEval = evaluateLinePriceRule({
-          rbu,
           orderDate: orderDateIso,
           pricingDate: pricingDateIso,
           needDate: needDateIso,
           confirmDate: confirmIso,
           hasQuotation: hasQuote,
           quoteValidDate: quoteValidIso,
-          matEffDate,
-          meuEffDate,
+          effDate,
           newPriceDate,
           cutoffShipDate,
           quoteSafeDate,
@@ -1059,8 +1057,7 @@
       const stats = {
         sheetName,
         autoPiStopDate: stopDate || null,
-        matEffectiveDate: matEffDate,
-        meuEffectiveDate: meuEffDate,
+        effectiveDate: effDate,
         newPriceDate,
         cutoffShipDate,
         quoteSafeDate,
@@ -1306,6 +1303,7 @@
       dropzone: document.getElementById("dropzone"),
       fileInput: document.getElementById("fileInput"),
       stopDate: document.getElementById("stopDateInput"),
+      effDate: document.getElementById("effDateInput"),
       newPriceDate: document.getElementById("newPriceDateInput"),
       cutoffShipDate: document.getElementById("cutoffShipDateInput"),
       quoteSafeDate: document.getElementById("quoteSafeDateInput"),
@@ -1367,6 +1365,7 @@
       try {
         currentAnalysis = analyzeData(currentParsed, {
           stopDate: els.stopDate.value.trim(),
+          effDate: els.effDate.value.trim(),
           newPriceDate: els.newPriceDate.value.trim(),
           cutoffShipDate: els.cutoffShipDate.value.trim(),
           quoteSafeDate: els.quoteSafeDate.value.trim(),

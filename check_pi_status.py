@@ -7,8 +7,8 @@
 - 任一 Line item 缺少確認交期，或任一 Line item 的 `Response Date >= 停發日` → 判定為「未發PI」。
 
 二、 2027 改新價與報價效期延長判斷規則（Line item 層級，並彙總至訂單層級）：
-- 依區域代碼 `DC` 決定規則生效日：MAT（`11`）自 `2026-12-01` 起；MEU（`14`）自 `2026-12-05` 起（12/1–12/4 寬限維持舊價）。
-- 生效日前入單：無論有無報價單，一律維持舊價（免改價）。
+- 規則公告／生效日（無論 MAT 或 MEU 區域，一律統一自 `2026-12-01` 起執行）。
+- 生效日前入單（`Header create date < 2026-12-01`）：無論有無報價單，一律維持舊價（免改價）。
 - 生效日起入單且「有有效報價單」（`CRM Quotation` 開頭為 `20` 且長度 14 碼）：
   * `Quotation Valid to >= 2027-03-01`：維持報價價（免改價）。
   * `Quotation Valid to <= 2027-02-28` 且交期超期（`Need by date > 2027-06-30` 或 `Con Deliv. dat > 2027-06-30`）：
@@ -51,8 +51,7 @@ DEFAULT_QUOTE_NO_COL = "CRM Quotation"
 DEFAULT_QUOTE_VALID_COL = "Quotation Valid to"
 
 DEFAULT_AUTO_PI_STOP_DATE = "2026-12-01"
-DEFAULT_MAT_EFFECTIVE_DATE = "2026-12-01"
-DEFAULT_MEU_EFFECTIVE_DATE = "2026-12-05"
+DEFAULT_EFFECTIVE_DATE = "2026-12-01"
 DEFAULT_NEW_PRICE_DATE = "2027-02-01"
 DEFAULT_CUTOFF_SHIP_DATE = "2027-06-30"
 DEFAULT_QUOTE_SAFE_DATE = "2027-03-01"
@@ -152,24 +151,23 @@ def _is_valid_quotation(quote_val: Any) -> bool:
 
 
 def _evaluate_line_price_rule(
-    rbu: str,
     order_dt: pd.Timestamp | Any,
     pricing_dt: pd.Timestamp | Any,
     need_dt: pd.Timestamp | Any,
     confirm_dt: pd.Timestamp | Any,
     has_quotation: bool,
     quote_valid_dt: pd.Timestamp | Any,
-    mat_eff_ts: pd.Timestamp,
-    meu_eff_ts: pd.Timestamp,
+    eff_ts: pd.Timestamp,
     new_price_ts: pd.Timestamp,
     cutoff_ship_ts: pd.Timestamp,
     quote_safe_ts: pd.Timestamp,
 ) -> tuple[str, str]:
     """依 2027 價格調整與報價效期規則判定單筆 Line item 的處置與規則說明。
 
+    無論 MAT 或 MEU，規則公告／生效日一律統一使用 `eff_ts`（預設 2026-12-01）。
     回傳：(調價處置, 調價規則明細)
     """
-    eff_ts = meu_eff_ts if rbu == "MEU" else mat_eff_ts
+    eff_str = eff_ts.strftime("%Y/%m/%d")
     new_price_str = new_price_ts.strftime("%Y/%m/%d")
     cutoff_str = cutoff_ship_ts.strftime("%Y/%m/%d")
     safe_str = quote_safe_ts.strftime("%Y/%m/%d")
@@ -186,11 +184,9 @@ def _evaluate_line_price_rule(
     )
     is_pending_confirm = (not is_ship_overdue) and (not has_confirm_dt)
 
-    # 0. 生效日前入單（MAT < 2026/12/01；MEU < 2026/12/05）：一律維持舊價
+    # 0. 生效日前入單（無論 MAT / MEU，一律 < eff_ts）：維持舊價
     if has_order_dt and order_dt < eff_ts:
-        if rbu == "MEU" and order_dt >= mat_eff_ts:
-            return ACTION_KEEP_OLD, "0. MEU 寬限期入單（維持舊價）"
-        return ACTION_KEEP_OLD, "0. 生效日前入單（維持舊價）"
+        return ACTION_KEEP_OLD, f"0. {eff_str} 前入單（維持舊價）"
 
     # B. 生效日起入單且「有有效報價單」
     if has_quotation:
@@ -239,8 +235,7 @@ def analyze_backlog(
     item_col: str = DEFAULT_ITEM_COL,
     fix_col: str = DEFAULT_FIX_COL,
     auto_pi_stop_date: str | None = DEFAULT_AUTO_PI_STOP_DATE,
-    mat_effective_date: str = DEFAULT_MAT_EFFECTIVE_DATE,
-    meu_effective_date: str = DEFAULT_MEU_EFFECTIVE_DATE,
+    effective_date: str = DEFAULT_EFFECTIVE_DATE,
     new_price_date: str = DEFAULT_NEW_PRICE_DATE,
     cutoff_ship_date: str = DEFAULT_CUTOFF_SHIP_DATE,
     quote_safe_date: str = DEFAULT_QUOTE_SAFE_DATE,
@@ -249,8 +244,7 @@ def analyze_backlog(
     """讀取 Backlog Excel 並同時計算人工 PI 狀態與 2027 調價／報價效期判斷。"""
     stop_ts = _parse_optional_date(auto_pi_stop_date)
     stop_date_label = stop_ts.strftime("%Y-%m-%d") if stop_ts is not None else None
-    mat_eff_ts = _parse_optional_date(mat_effective_date) or pd.Timestamp(DEFAULT_MAT_EFFECTIVE_DATE)
-    meu_eff_ts = _parse_optional_date(meu_effective_date) or pd.Timestamp(DEFAULT_MEU_EFFECTIVE_DATE)
+    eff_ts = _parse_optional_date(effective_date) or pd.Timestamp(DEFAULT_EFFECTIVE_DATE)
     new_price_ts = _parse_optional_date(new_price_date) or pd.Timestamp(DEFAULT_NEW_PRICE_DATE)
     cutoff_ship_ts = _parse_optional_date(cutoff_ship_date) or pd.Timestamp(DEFAULT_CUTOFF_SHIP_DATE)
     quote_safe_ts = _parse_optional_date(quote_safe_date) or pd.Timestamp(DEFAULT_QUOTE_SAFE_DATE)
@@ -349,21 +343,19 @@ def analyze_backlog(
 
     price_results = [
         _evaluate_line_price_rule(
-            rbu=rbu,
             order_dt=order_dt,
             pricing_dt=pricing_dt,
             need_dt=need_dt,
             confirm_dt=confirm_dt,
             has_quotation=bool(has_quote),
             quote_valid_dt=quote_valid_dt,
-            mat_eff_ts=mat_eff_ts,
-            meu_eff_ts=meu_eff_ts,
+            eff_ts=eff_ts,
             new_price_ts=new_price_ts,
             cutoff_ship_ts=cutoff_ship_ts,
             quote_safe_ts=quote_safe_ts,
         )
-        for rbu, order_dt, pricing_dt, need_dt, confirm_dt, has_quote, quote_valid_dt in df[
-            ["_rbu", "_order_dt", "_pricing_dt", "_need_dt", "_confirm_dt", "_has_quote", "_quote_valid_dt"]
+        for order_dt, pricing_dt, need_dt, confirm_dt, has_quote, quote_valid_dt in df[
+            ["_order_dt", "_pricing_dt", "_need_dt", "_confirm_dt", "_has_quote", "_quote_valid_dt"]
         ].itertuples(index=False, name=None)
     ]
     df["調價處置"] = [r[0] for r in price_results]
@@ -574,8 +566,7 @@ def analyze_backlog(
         "source_file": resolved_name,
         "sheet_name": target_sheet,
         "auto_pi_stop_date": stop_date_label,
-        "mat_effective_date": mat_eff_ts.strftime("%Y-%m-%d"),
-        "meu_effective_date": meu_eff_ts.strftime("%Y-%m-%d"),
+        "effective_date": eff_ts.strftime("%Y-%m-%d"),
         "new_price_date": new_price_ts.strftime("%Y-%m-%d"),
         "cutoff_ship_date": cutoff_ship_ts.strftime("%Y-%m-%d"),
         "quote_safe_date": quote_safe_ts.strftime("%Y-%m-%d"),
@@ -724,8 +715,8 @@ def _build_summary_sheet(
         (
             "報價安全效期日",
             f">= {stats['quote_safe_date']}",
-            "區域生效日",
-            f"MAT {stats['mat_effective_date']} / MEU {stats['meu_effective_date']}",
+            "價格公告日（全區統一）",
+            stats["effective_date"],
         ),
     ]
     for idx, row in enumerate(meta_rows, start=3):
@@ -896,6 +887,7 @@ def main() -> None:
         default=DEFAULT_AUTO_PI_STOP_DATE,
         help=f"停止自動發送 PI 起始日（含當日，YYYY-MM-DD；傳入空字串停用，預設：{DEFAULT_AUTO_PI_STOP_DATE}）",
     )
+    parser.add_argument("--effective-date", default=DEFAULT_EFFECTIVE_DATE, help=f"價格公告／規則生效日（MAT 與 MEU 統一，預設：{DEFAULT_EFFECTIVE_DATE}）")
     parser.add_argument("--new-price-date", default=DEFAULT_NEW_PRICE_DATE, help=f"新價格生效日（預設：{DEFAULT_NEW_PRICE_DATE}）")
     parser.add_argument("--cutoff-ship-date", default=DEFAULT_CUTOFF_SHIP_DATE, help=f"舊價交期截止日（預設：{DEFAULT_CUTOFF_SHIP_DATE}）")
     parser.add_argument("--quote-safe-date", default=DEFAULT_QUOTE_SAFE_DATE, help=f"報價安全效期日（預設：{DEFAULT_QUOTE_SAFE_DATE}）")
@@ -918,6 +910,7 @@ def main() -> None:
         deliv_col=args.deliv_col,
         resp_col=args.resp_col,
         auto_pi_stop_date=args.stop_date or None,
+        effective_date=args.effective_date,
         new_price_date=args.new_price_date,
         cutoff_ship_date=args.cutoff_ship_date,
         quote_safe_date=args.quote_safe_date,

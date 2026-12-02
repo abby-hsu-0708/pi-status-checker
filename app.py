@@ -13,7 +13,7 @@ import streamlit as st
 import check_pi_status
 
 # 防止 Streamlit Cloud 熱重載時 sys.modules 仍快取舊版 check_pi_status 模組導致 ImportError
-if not hasattr(check_pi_status, "DEFAULT_NEW_PRICE_DATE"):
+if not hasattr(check_pi_status, "DEFAULT_EFFECTIVE_DATE"):
     check_pi_status = importlib.reload(check_pi_status)
 
 ACTION_APPLIED_NEW = check_pi_status.ACTION_APPLIED_NEW
@@ -23,10 +23,9 @@ ACTION_REPRICE = check_pi_status.ACTION_REPRICE
 DEFAULT_AUTO_PI_STOP_DATE = check_pi_status.DEFAULT_AUTO_PI_STOP_DATE
 DEFAULT_CUTOFF_SHIP_DATE = check_pi_status.DEFAULT_CUTOFF_SHIP_DATE
 DEFAULT_DELIV_COL = check_pi_status.DEFAULT_DELIV_COL
+DEFAULT_EFFECTIVE_DATE = check_pi_status.DEFAULT_EFFECTIVE_DATE
 DEFAULT_FIX_COL = check_pi_status.DEFAULT_FIX_COL
 DEFAULT_ITEM_COL = check_pi_status.DEFAULT_ITEM_COL
-DEFAULT_MAT_EFFECTIVE_DATE = check_pi_status.DEFAULT_MAT_EFFECTIVE_DATE
-DEFAULT_MEU_EFFECTIVE_DATE = check_pi_status.DEFAULT_MEU_EFFECTIVE_DATE
 DEFAULT_NEW_PRICE_DATE = check_pi_status.DEFAULT_NEW_PRICE_DATE
 DEFAULT_ORDER_COL = check_pi_status.DEFAULT_ORDER_COL
 DEFAULT_QUOTE_SAFE_DATE = check_pi_status.DEFAULT_QUOTE_SAFE_DATE
@@ -51,8 +50,7 @@ def run_cached_analysis(
     item_col: str,
     fix_col: str,
     auto_pi_stop_date: str | None,
-    mat_effective_date: str,
-    meu_effective_date: str,
+    effective_date: str,
     new_price_date: str,
     cutoff_ship_date: str,
     quote_safe_date: str,
@@ -67,8 +65,7 @@ def run_cached_analysis(
         item_col=item_col,
         fix_col=fix_col,
         auto_pi_stop_date=auto_pi_stop_date,
-        mat_effective_date=mat_effective_date,
-        meu_effective_date=meu_effective_date,
+        effective_date=effective_date,
         new_price_date=new_price_date,
         cutoff_ship_date=cutoff_ship_date,
         quote_safe_date=quote_safe_date,
@@ -116,6 +113,11 @@ with st.sidebar:
 
     st.divider()
     st.header("2. 2027 調價與報價效期規則")
+    effective_date_val = st.date_input(
+        "價格公告／規則生效日（MAT 與 MEU 統一）",
+        value=date.fromisoformat(DEFAULT_EFFECTIVE_DATE),
+        help="無論 MAT 或 MEU，早於此日期入單維持舊價；此日期（含當日）起入單適用 2027 調價規則。",
+    )
     new_price_date_val = st.date_input(
         "新價格生效日（含當日）",
         value=date.fromisoformat(DEFAULT_NEW_PRICE_DATE),
@@ -131,14 +133,6 @@ with st.sidebar:
         value=date.fromisoformat(DEFAULT_QUOTE_SAFE_DATE),
         help="有報價單且 Quotation Valid to >= 此日期不論交期維持報價價。",
     )
-    mat_eff_date_val = st.date_input(
-        "MAT（DC=11）規則生效日",
-        value=date.fromisoformat(DEFAULT_MAT_EFFECTIVE_DATE),
-    )
-    meu_eff_date_val = st.date_input(
-        "MEU（DC=14）規則生效日",
-        value=date.fromisoformat(DEFAULT_MEU_EFFECTIVE_DATE),
-    )
 
     st.divider()
     st.header("3. 欄位設定")
@@ -152,7 +146,8 @@ with st.sidebar:
 
 st.caption(
     f"人工 PI 規則：全項有交期且 Response Date < {auto_pi_stop_date or '未啟用'} → 已發PI，否則未發PI。｜ "
-    f"2027 調價規則：新價生效日 {new_price_date_val.isoformat()}（Pricing Date >= 此日免改價）、"
+    f"2027 調價規則：價格公告日 {effective_date_val.isoformat()}（MAT / MEU 統一）、"
+    f"新價生效日 {new_price_date_val.isoformat()}（Pricing Date >= 此日免改價）、"
     f"舊價交期 <= {cutoff_ship_date_val.isoformat()}、報價安全效期 >= {quote_safe_date_val.isoformat()}。"
 )
 
@@ -178,8 +173,7 @@ try:
             item_col=item_col,
             fix_col=fix_col,
             auto_pi_stop_date=auto_pi_stop_date,
-            mat_effective_date=mat_eff_date_val.isoformat(),
-            meu_effective_date=meu_eff_date_val.isoformat(),
+            effective_date=effective_date_val.isoformat(),
             new_price_date=new_price_date_val.isoformat(),
             cutoff_ship_date=cutoff_ship_date_val.isoformat(),
             quote_safe_date=quote_safe_date_val.isoformat(),
