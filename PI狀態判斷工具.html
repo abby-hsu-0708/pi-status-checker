@@ -235,7 +235,7 @@
     <header>
       <div>
         <h1>人工 PI 狀態判斷工具</h1>
-        <p>判斷邏輯：同一張訂單（Sales Doc.）所有 Line item 皆有交期（Con Deliv. dat）→ 已發PI；任一缺交期 → 未發PI</p>
+        <p>判斷邏輯：同一張訂單（Sales Doc.）所有 Line item 皆有交期（Con Deliv. dat）且 Response Date 早於停發日（預設 2026-12-01）→ 已發PI；否則 → 未發PI</p>
       </div>
       <div class="badge-offline">本機離線運算・資料不上傳雲端</div>
     </header>
@@ -249,12 +249,20 @@
 
       <div class="config-bar">
         <div class="field">
+          <label for="stopDateInput">停止自動發PI起日（含當日）</label>
+          <input id="stopDateInput" type="date" value="2026-12-01" />
+        </div>
+        <div class="field">
           <label for="orderColInput">訂單編號欄位名稱</label>
           <input id="orderColInput" type="text" value="Sales Doc." />
         </div>
         <div class="field">
           <label for="delivColInput">交期欄位名稱</label>
           <input id="delivColInput" type="text" value="Con Deliv. dat" />
+        </div>
+        <div class="field">
+          <label for="respColInput">回覆日欄位名稱</label>
+          <input id="respColInput" type="text" value="Response Date" />
         </div>
         <div class="field">
           <label for="itemColInput">項次欄位名稱</label>
@@ -264,7 +272,7 @@
           <label for="fixColInput">鎖定標記欄位名稱</label>
           <input id="fixColInput" type="text" value="Fix" />
         </div>
-        <button id="recalcBtn" class="btn btn-secondary" disabled>套用欄位並重新計算</button>
+        <button id="recalcBtn" class="btn btn-secondary" disabled>套用設定並重新計算</button>
       </div>
       <div id="errorBox" class="error-box"></div>
     </section>
@@ -281,17 +289,17 @@
         <div class="kpi-card kpi-issued">
           <div class="label">已發PI 訂單數</div>
           <div id="kpiIssued" class="value">0</div>
-          <div id="kpiIssuedSub" class="sub">全部 Line item 皆有交期</div>
+          <div id="kpiIssuedSub" class="sub">全部有交期且回覆日早於停發日</div>
         </div>
         <div class="kpi-card kpi-unissued">
           <div class="label">未發PI 訂單數（待處理）</div>
           <div id="kpiUnissued" class="value">0</div>
-          <div id="kpiUnissuedSub" class="sub">全部無交期 0 張 / 部分有交期 0 張</div>
+          <div id="kpiUnissuedSub" class="sub">全無 0 / 部分 0 / 停發日起 0</div>
         </div>
         <div class="kpi-card kpi-warn">
           <div class="label">Fix 未鎖定複核</div>
           <div id="kpiUnfixed" class="value">0</div>
-          <div id="kpiUnfixedSub" class="sub">有交期但 Fix 空白（目前歸入已發PI）</div>
+          <div id="kpiUnfixedSub" class="sub">有交期但 Fix 空白</div>
         </div>
       </div>
 
@@ -301,7 +309,7 @@
             <button class="tab active" data-tab="unissued">未發PI 清單</button>
             <button class="tab" data-tab="all">全部訂單彙總</button>
             <button class="tab" data-tab="unfixed">Fix 未鎖定複核</button>
-            <button class="tab" data-tab="missingItems">缺交期明細</button>
+            <button class="tab" data-tab="missingItems">未發PI 觸發明細</button>
           </div>
           <div class="actions">
             <input id="searchInput" class="search-input" type="text" placeholder="搜尋訂單號 / 客戶 / PO No." />
@@ -665,9 +673,36 @@
       return String(val).trim();
     }
 
+    function normalizeIsoDate(val) {
+      if (!isNonEmpty(val)) return "";
+      if (typeof val === "number" && isFinite(val)) return excelSerialToIsoDate(val);
+      const s = String(val).trim();
+      const m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+      if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+      const d = new Date(s);
+      if (!isNaN(d.getTime())) {
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+      }
+      return "";
+    }
+
+    function sortItemIds(arr) {
+      return [...arr].sort((a, b) => {
+        const aNum = /^\d+$/.test(a);
+        const bNum = /^\d+$/.test(b);
+        if (aNum && bNum) return Number(a) - Number(b);
+        if (aNum !== bNum) return aNum ? -1 : 1;
+        return a.localeCompare(b);
+      });
+    }
+
     function analyzeData(parsed, cfg) {
       const { headers, rows, sheetName } = parsed;
-      const missing = [cfg.orderCol, cfg.delivCol].filter((c) => !headers.includes(c));
+      const stopDate = cfg.stopDate ? normalizeIsoDate(cfg.stopDate) : "";
+      const respCol = cfg.respCol || "Response Date";
+      const requiredCols = [cfg.orderCol, cfg.delivCol];
+      if (stopDate) requiredCols.push(respCol);
+      const missing = requiredCols.filter((c) => !headers.includes(c));
       if (missing.length > 0) {
         throw new Error(`找不到必要欄位：${missing.join("、")}。此檔案現有欄位：${headers.join(", ")}`);
       }
@@ -681,6 +716,8 @@
           continue;
         }
         const hasDeliv = isNonEmpty(row[cfg.delivCol]);
+        const respIso = headers.includes(respCol) ? normalizeIsoDate(row[respCol]) : "";
+        const afterStop = Boolean(stopDate && respIso && respIso >= stopDate);
         const hasFix = headers.includes(cfg.fixCol) && isNonEmpty(row[cfg.fixCol]) && String(row[cfg.fixCol]).trim().toUpperCase() === "X";
         const unfixedWithDeliv = hasDeliv && !hasFix;
         validRows.push({
@@ -688,6 +725,8 @@
           orderId,
           itemId: headers.includes(cfg.itemCol) ? (cleanId(row[cfg.itemCol]) || "") : "",
           hasDeliv,
+          respIso,
+          afterStop,
           hasFix,
           unfixedWithDeliv,
         });
@@ -703,19 +742,31 @@
       for (const [orderId, group] of orderMap.entries()) {
         const totalItems = group.length;
         let withDeliv = 0;
+        let afterStopCnt = 0;
         let unfixedCnt = 0;
         let totalNetValue = 0;
         const poSet = new Set();
         const missingItems = [];
+        const afterStopItems = [];
         let soldTo = "";
         let headerCreate = "";
         let curr = "";
+        let maxResp = "";
+        let minResp = "";
         let hasLaterAddedMissing = false;
 
         for (const item of group) {
           if (item.hasDeliv) withDeliv++;
           else if (item.itemId) missingItems.push(item.itemId);
+          if (item.afterStop) {
+            afterStopCnt++;
+            if (item.itemId) afterStopItems.push(item.itemId);
+          }
           if (item.unfixedWithDeliv) unfixedCnt++;
+          if (item.respIso) {
+            if (!maxResp || item.respIso > maxResp) maxResp = item.respIso;
+            if (!minResp || item.respIso < minResp) minResp = item.respIso;
+          }
 
           const r = item.raw;
           if (!soldTo && isNonEmpty(r["Sold-to Name(F)"])) soldTo = String(r["Sold-to Name(F)"]).trim();
@@ -733,20 +784,24 @@
         }
 
         const withoutDeliv = totalItems - withDeliv;
-        const piStatus = withoutDeliv === 0 ? "已發PI" : "未發PI";
-        const detailStatus = withoutDeliv === 0 ? "全部有交期" : (withDeliv === 0 ? "全部無交期" : "部分有交期");
-
-        missingItems.sort((a, b) => {
-          const aNum = /^\d+$/.test(a);
-          const bNum = /^\d+$/.test(b);
-          if (aNum && bNum) return Number(a) - Number(b);
-          if (aNum !== bNum) return aNum ? -1 : 1;
-          return a.localeCompare(b);
-        });
+        let piStatus;
+        let detailStatus;
+        if (withoutDeliv > 0) {
+          piStatus = "未發PI";
+          detailStatus = withDeliv === 0 ? "全部無交期" : "部分有交期";
+        } else if (afterStopCnt > 0) {
+          piStatus = "未發PI";
+          detailStatus = "停發日起回覆(全有交期)";
+        } else {
+          piStatus = "已發PI";
+          detailStatus = "全部有交期";
+        }
 
         const riskNotes = [];
         if (detailStatus === "部分有交期" && hasLaterAddedMissing) {
           riskNotes.push("含事後新增/拆單子項缺交期，建議確認原單是否曾發PI");
+        } else if (detailStatus === "停發日起回覆(全有交期)" && stopDate && minResp && minResp < stopDate) {
+          riskNotes.push(`部分項次早於 ${stopDate} 已回覆、其餘於 ${stopDate}(含)後才回覆，建議確認原單是否曾發PI`);
         }
         if (unfixedCnt > 0) {
           riskNotes.push(`有 ${unfixedCnt} 項已押交期但 Fix 未鎖定`);
@@ -759,10 +814,13 @@
           soldTo,
           poNo: Array.from(poSet).sort().join(", "),
           headerCreate,
+          maxResp,
           totalItems,
           withDeliv,
           withoutDeliv,
-          missingItems: missingItems.join(", "),
+          afterStopCnt,
+          missingItems: sortItemIds(missingItems).join(", "),
+          afterStopItems: sortItemIds(afterStopItems).join(", "),
           totalNetValue: Math.round(totalNetValue * 100) / 100,
           curr,
           unfixedCnt,
@@ -770,7 +828,7 @@
         });
       }
 
-      const rank = { "全部無交期": 0, "部分有交期": 1, "全部有交期": 2 };
+      const rank = { "全部無交期": 0, "部分有交期": 1, "停發日起回覆(全有交期)": 2, "全部有交期": 3 };
       orderSummary.sort((a, b) => (rank[a.detailStatus] - rank[b.detailStatus]) || a.orderId.localeCompare(b.orderId));
 
       const orderLookup = new Map(orderSummary.map((o) => [o.orderId, o]));
@@ -779,11 +837,13 @@
         return {
           ...rec.raw,
           "整張訂單PI狀態": o.piStatus,
-          "交期完整度": o.detailStatus,
+          "判斷分類": o.detailStatus,
           "訂單總項數": o.totalItems,
           "缺交期項數": o.withoutDeliv,
+          "停發日起回覆項數": o.afterStopCnt,
           "Fix未鎖定項數": o.unfixedCnt,
           "本項有無交期": rec.hasDeliv ? "有交期" : "無交期",
+          "本項是否停發日起回覆": rec.afterStop ? "是" : "否",
           "Fix鎖定狀態": rec.hasFix ? "已鎖定(X)" : (rec.hasDeliv ? "有交期但未鎖定" : "無交期"),
         };
       });
@@ -791,9 +851,14 @@
       const unissuedOrders = orderSummary.filter((o) => o.piStatus === "未發PI");
       const unfixedOrders = orderSummary.filter((o) => o.unfixedCnt > 0);
       const missingLineItems = detailRows.filter((r) => r["本項有無交期"] === "無交期");
+      const afterStopLineItems = detailRows.filter((r) => r["本項是否停發日起回覆"] === "是");
+      const triggerLineItems = detailRows.filter(
+        (r) => r["本項有無交期"] === "無交期" || r["本項是否停發日起回覆"] === "是"
+      );
 
       const stats = {
         sheetName,
+        autoPiStopDate: stopDate || null,
         excludedRows,
         validLineItems: detailRows.length,
         totalOrders: orderSummary.length,
@@ -801,9 +866,11 @@
         unissuedOrders: unissuedOrders.length,
         allMissingOrders: orderSummary.filter((o) => o.detailStatus === "全部無交期").length,
         partialMissingOrders: orderSummary.filter((o) => o.detailStatus === "部分有交期").length,
+        afterStopDateOrders: orderSummary.filter((o) => o.detailStatus === "停發日起回覆(全有交期)").length,
         issuedLineItems: detailRows.filter((r) => r["整張訂單PI狀態"] === "已發PI").length,
         unissuedLineItems: detailRows.filter((r) => r["整張訂單PI狀態"] === "未發PI").length,
         missingDelivLineItems: missingLineItems.length,
+        afterStopLineItems: afterStopLineItems.length,
         unfixedOrders: unfixedOrders.length,
         unfixedLineItems: detailRows.filter((r) => r["Fix鎖定狀態"] === "有交期但未鎖定").length,
       };
@@ -812,10 +879,13 @@
         stats,
         headers,
         orderCol: cfg.orderCol,
+        delivCol: cfg.delivCol,
+        respCol,
         orderSummary,
         unissuedOrders,
         unfixedOrders,
         missingLineItems,
+        triggerLineItems,
         detailRows,
       };
     }
@@ -889,29 +959,34 @@
       const summaryCols = ["指標分類", "項目", "數量", "說明"];
       const summaryRows = [
         ["檔案資訊", "來源檔案", sourceFileName, `工作表：${s.sheetName}（排除非訂單列 ${s.excludedRows} 筆）`],
+        ["規則參數", "停止自動發PI起日", s.autoPiStopDate || "未啟用", "Response Date >= 此日期（含當日）判定為未發PI"],
         ["訂單層級", "有效訂單總數", s.totalOrders, "獨立訂單總張數"],
-        ["訂單層級", "已發PI 訂單數", s.issuedOrders, "整張訂單所有 Line item 皆有交期"],
-        ["訂單層級", "未發PI 訂單數（合計）", s.unissuedOrders, "任一 Line item 缺交期，詳見「未發PI清單」"],
+        ["訂單層級", "已發PI 訂單數", s.issuedOrders, "全部有交期且回覆日早於停發日"],
+        ["訂單層級", "未發PI 訂單數（合計）", s.unissuedOrders, "缺交期或停發日(含)起回覆，詳見「未發PI清單」"],
         ["未發PI細分", "全部無交期", s.allMissingOrders, "整張訂單皆尚未回覆交期"],
         ["未發PI細分", "部分有交期", s.partialMissingOrders, "部分 Line item 已押交期、部分缺交期"],
+        ["未發PI細分", "停發日起回覆(全有交期)", s.afterStopDateOrders, s.autoPiStopDate ? `全部有交期但含 Response Date >= ${s.autoPiStopDate}` : "未啟用停發日規則"],
         ["明細層級", "有效 Line item 總筆數", s.validLineItems, "已排除 SAP 合計列"],
         ["明細層級", "已發PI 訂單明細筆數", s.issuedLineItems, "所屬訂單判定為已發PI"],
-        ["明細層級", "未發PI 訂單明細筆數", s.unissuedLineItems, `其中缺交期項目共 ${s.missingDelivLineItems} 筆`],
-        ["風險複核", "Fix 未鎖定訂單數", s.unfixedOrders, `共 ${s.unfixedLineItems} 筆有交期但 Fix 空白（目前歸入已發PI）`],
+        ["明細層級", "未發PI 訂單明細筆數", s.unissuedLineItems, `缺交期 ${s.missingDelivLineItems} 筆；停發日起回覆 ${s.afterStopLineItems} 筆`],
+        ["風險複核", "Fix 未鎖定訂單數", s.unfixedOrders, `共 ${s.unfixedLineItems} 筆有交期但 Fix 空白`],
       ];
 
       const orderCols = [
-        analysis.orderCol, "整張訂單PI狀態", "交期完整度", "客戶名稱", "PO No.", "訂單建立日",
-        "訂單總項數", "有交期項數", "缺交期項數", "缺交期Item編號", "訂單總金額", "幣別",
-        "Fix未鎖定項數", "風險備註",
+        analysis.orderCol, "整張訂單PI狀態", "判斷分類", "客戶名稱", "PO No.", "訂單建立日", "最新回覆日",
+        "訂單總項數", "有交期項數", "缺交期項數", "停發日起回覆項數", "缺交期Item編號", "停發日起回覆Item編號",
+        "訂單總金額", "幣別", "Fix未鎖定項數", "風險備註",
       ];
       const mapOrderRow = (o) => [
-        o.orderId, o.piStatus, o.detailStatus, o.soldTo, o.poNo, o.headerCreate,
-        o.totalItems, o.withDeliv, o.withoutDeliv, o.missingItems, o.totalNetValue, o.curr,
-        o.unfixedCnt, o.riskNotes,
+        o.orderId, o.piStatus, o.detailStatus, o.soldTo, o.poNo, o.headerCreate, o.maxResp,
+        o.totalItems, o.withDeliv, o.withoutDeliv, o.afterStopCnt, o.missingItems, o.afterStopItems,
+        o.totalNetValue, o.curr, o.unfixedCnt, o.riskNotes,
       ];
 
-      const extraDetailCols = ["整張訂單PI狀態", "交期完整度", "訂單總項數", "缺交期項數", "Fix未鎖定項數", "本項有無交期", "Fix鎖定狀態"];
+      const extraDetailCols = [
+        "整張訂單PI狀態", "判斷分類", "訂單總項數", "缺交期項數", "停發日起回覆項數",
+        "Fix未鎖定項數", "本項有無交期", "本項是否停發日起回覆", "Fix鎖定狀態",
+      ];
       const detailCols = [...analysis.headers, ...extraDetailCols];
       const detailMatrix = analysis.detailRows.map((r) => detailCols.map((col) => r[col] ?? ""));
 
@@ -1002,8 +1077,10 @@
     const els = {
       dropzone: document.getElementById("dropzone"),
       fileInput: document.getElementById("fileInput"),
+      stopDate: document.getElementById("stopDateInput"),
       orderCol: document.getElementById("orderColInput"),
       delivCol: document.getElementById("delivColInput"),
+      respCol: document.getElementById("respColInput"),
       itemCol: document.getElementById("itemColInput"),
       fixCol: document.getElementById("fixColInput"),
       recalcBtn: document.getElementById("recalcBtn"),
@@ -1054,8 +1131,10 @@
       showError("");
       try {
         currentAnalysis = analyzeData(currentParsed, {
+          stopDate: els.stopDate.value.trim(),
           orderCol: els.orderCol.value.trim(),
           delivCol: els.delivCol.value.trim(),
+          respCol: els.respCol.value.trim(),
           itemCol: els.itemCol.value.trim(),
           fixCol: els.fixCol.value.trim(),
         });
@@ -1073,6 +1152,7 @@
       els.metaStrip.innerHTML = `
         <span><strong>檔案：</strong>${escapeHtml(currentFileName)}</span>
         <span><strong>工作表：</strong>${escapeHtml(s.sheetName)}</span>
+        <span><strong>停止自動發PI起日：</strong>${escapeHtml(s.autoPiStopDate || "未啟用")}</span>
         <span><strong>已排除非訂單列（合計列/空白）：</strong>${s.excludedRows} 筆</span>
       `;
       els.kpiTotal.textContent = s.totalOrders.toLocaleString();
@@ -1080,7 +1160,7 @@
       els.kpiIssued.textContent = s.issuedOrders.toLocaleString();
       els.kpiIssuedSub.textContent = `共 ${s.issuedLineItems.toLocaleString()} 筆明細`;
       els.kpiUnissued.textContent = s.unissuedOrders.toLocaleString();
-      els.kpiUnissuedSub.textContent = `全部無交期 ${s.allMissingOrders} 張 / 部分有交期 ${s.partialMissingOrders} 張`;
+      els.kpiUnissuedSub.textContent = `全無 ${s.allMissingOrders} / 部分 ${s.partialMissingOrders} / 停發日起 ${s.afterStopDateOrders}`;
       els.kpiUnfixed.textContent = s.unfixedOrders.toLocaleString();
       els.kpiUnfixedSub.textContent = `共 ${s.unfixedLineItems} 筆有交期但 Fix 空白`;
     }
@@ -1092,12 +1172,12 @@
       if (activeTab === "missingItems") {
         const cols = [
           currentAnalysis.orderCol, "Item", "Sold-to Name(F)", "PO No.", "Model",
-          "Order Quantity", "Net value", "Header create date", "Item create date", "交期完整度",
+          "Order Quantity", "Net value", currentAnalysis.delivCol, currentAnalysis.respCol, "判斷分類",
         ];
         els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
-        const rows = currentAnalysis.missingLineItems.filter((r) => {
+        const rows = currentAnalysis.triggerLineItems.filter((r) => {
           if (!kw) return true;
-          return [r[currentAnalysis.orderCol], r["Sold-to Name(F)"], r["PO No."], r["Model"]]
+          return [r[currentAnalysis.orderCol], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["判斷分類"]]
             .some((v) => String(v ?? "").toLowerCase().includes(kw));
         });
         els.tableBody.innerHTML = rows.length
@@ -1109,9 +1189,9 @@
               <td>${escapeHtml(r["Model"])}</td>
               <td class="num">${escapeHtml(r["Order Quantity"])}</td>
               <td class="num">${formatMoney(r["Net value"])}</td>
-              <td>${escapeHtml(r["Header create date"])}</td>
-              <td>${escapeHtml(r["Item create date"])}</td>
-              <td><span class="pill pill-unissued">${escapeHtml(r["交期完整度"])}</span></td>
+              <td>${escapeHtml(r[currentAnalysis.delivCol])}</td>
+              <td>${escapeHtml(r[currentAnalysis.respCol])}</td>
+              <td><span class="pill pill-unissued">${escapeHtml(r["判斷分類"])}</span></td>
             </tr>`).join("")
           : `<tr><td colspan="${cols.length}" style="text-align:center;color:#5b6777;padding:24px;">查無符合條件的資料</td></tr>`;
         return;
@@ -1130,8 +1210,8 @@
       });
 
       const headers = [
-        currentAnalysis.orderCol, "PI狀態", "交期完整度", "客戶名稱", "PO No.", "訂單建立日",
-        "總項數", "有交期", "缺交期", "缺交期 Item", "訂單總金額", "Fix未鎖定", "風險備註",
+        currentAnalysis.orderCol, "PI狀態", "判斷分類", "客戶名稱", "PO No.", "訂單建立日", "最新回覆日",
+        "總項數", "缺交期", "停發日起回覆", "缺交期 Item", "停發日起回覆 Item", "訂單總金額", "Fix未鎖定", "風險備註",
       ];
       els.tableHead.innerHTML = `<tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>`;
       els.tableBody.innerHTML = filtered.length
@@ -1145,10 +1225,12 @@
               <td class="wrap">${escapeHtml(o.soldTo)}</td>
               <td class="wrap">${escapeHtml(o.poNo)}</td>
               <td>${escapeHtml(o.headerCreate)}</td>
+              <td>${escapeHtml(o.maxResp)}</td>
               <td class="num">${o.totalItems}</td>
-              <td class="num">${o.withDeliv}</td>
               <td class="num">${o.withoutDeliv}</td>
+              <td class="num">${o.afterStopCnt}</td>
               <td class="wrap">${escapeHtml(o.missingItems)}</td>
+              <td class="wrap">${escapeHtml(o.afterStopItems)}</td>
               <td class="num">${formatMoney(o.totalNetValue)} ${escapeHtml(o.curr)}</td>
               <td class="num">${fixBadge}</td>
               <td class="wrap">${escapeHtml(o.riskNotes)}</td>

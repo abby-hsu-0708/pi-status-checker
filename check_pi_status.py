@@ -2,8 +2,9 @@
 
 判斷規則：
 - 以訂單編號（預設 `Sales Doc.`）分組，檢查整張訂單底下的每一個 Line item。
-- 全部 Line item 皆有確認交期（預設 `Con Deliv. dat`）→ 判定為「已發PI」。
-- 任一 Line item 缺少確認交期 → 判定為「未發PI」。
+- 全部 Line item 皆有確認交期（預設 `Con Deliv. dat`），且（若啟用停發日規則）所有 Line item 的
+  `Response Date` 均早於停止自動發送 PI 起始日（預設 `2026-12-01`，含當日視為已停發）→ 判定為「已發PI」。
+- 任一 Line item 缺少確認交期，或任一 Line item 的 `Response Date >= 停發日` → 判定為「未發PI」。
 - 自動排除 `Sales Doc.` 為空的 SAP 合計列或空白列。
 """
 
@@ -22,8 +23,10 @@ import pandas as pd
 
 DEFAULT_ORDER_COL = "Sales Doc."
 DEFAULT_DELIV_COL = "Con Deliv. dat"
+DEFAULT_RESP_COL = "Response Date"
 DEFAULT_ITEM_COL = "Item"
 DEFAULT_FIX_COL = "Fix"
+DEFAULT_AUTO_PI_STOP_DATE = "2026-12-01"
 
 # 樣式配色定義
 FILL_HEADER = PatternFill("solid", fgColor="1F4E78")
@@ -81,15 +84,19 @@ def _join_unique_str(series: pd.Series) -> str:
     return ", ".join(vals)
 
 
-def _join_missing_items(df_group: pd.DataFrame, item_col: str) -> str:
-    """列出同訂單中缺交期的 Line item 編號。"""
-    if item_col not in df_group.columns:
-        return ""
-    missing = df_group.loc[~df_group["_has_deliv"], item_col].dropna().astype(str).str.strip()
-    items = [v for v in missing if v]
-    # 嘗試依數值大小排序，非純數字則依字典序
+def _join_item_ids(series: pd.Series) -> str:
+    """整理並排序 Item 編號清單。"""
+    items = [str(v).strip() for v in series.dropna() if str(v).strip()]
     items.sort(key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
     return ", ".join(items)
+
+
+def _parse_stop_date(stop_date: str | None) -> pd.Timestamp | None:
+    """解析停止自動發送 PI 起始日期字串（含當日）。"""
+    if not stop_date or not str(stop_date).strip():
+        return None
+    ts = pd.to_datetime(str(stop_date).strip(), errors="raise")
+    return ts.normalize()
 
 
 def analyze_backlog(
@@ -97,11 +104,16 @@ def analyze_backlog(
     sheet_name: str | None = None,
     order_col: str = DEFAULT_ORDER_COL,
     deliv_col: str = DEFAULT_DELIV_COL,
+    resp_col: str = DEFAULT_RESP_COL,
     item_col: str = DEFAULT_ITEM_COL,
     fix_col: str = DEFAULT_FIX_COL,
+    auto_pi_stop_date: str | None = DEFAULT_AUTO_PI_STOP_DATE,
     source_name: str | None = None,
 ) -> dict[str, Any]:
     """讀取 Backlog Excel 並依訂單層級判斷人工 PI 發送狀態。"""
+    stop_ts = _parse_stop_date(auto_pi_stop_date)
+    stop_date_label = stop_ts.strftime("%Y-%m-%d") if stop_ts is not None else None
+
     target_sheet = _detect_data_sheet(excel_source, sheet_name)
     if hasattr(excel_source, "seek"):
         excel_source.seek(0)
@@ -115,10 +127,14 @@ def analyze_backlog(
         if source_name
         else (excel_source.name if isinstance(excel_source, Path) else "uploaded.xlsx")
     )
+
     # 清理欄位名稱前後空白
     raw_df.columns = [str(c).strip() for c in raw_df.columns]
 
-    missing_cols = [c for c in (order_col, deliv_col) if c not in raw_df.columns]
+    required_cols = [order_col, deliv_col]
+    if stop_ts is not None:
+        required_cols.append(resp_col)
+    missing_cols = [c for c in required_cols if c not in raw_df.columns]
     if missing_cols:
         raise ValueError(
             f"缺少必要欄位：{missing_cols}。檔案現有欄位：{list(raw_df.columns)}"
@@ -136,6 +152,17 @@ def analyze_backlog(
     # 判斷每筆 Line item 是否有有效交期
     df["_has_deliv"] = df[deliv_col].apply(_is_non_empty)
 
+    # 判斷每筆 Line item 的 Response Date 是否落於停發日（含當日）之後
+    if resp_col in df.columns:
+        df["_resp_dt"] = pd.to_datetime(df[resp_col], errors="coerce").dt.normalize()
+    else:
+        df["_resp_dt"] = pd.NaT
+
+    if stop_ts is not None:
+        df["_after_stop"] = df["_resp_dt"].notna() & (df["_resp_dt"] >= stop_ts)
+    else:
+        df["_after_stop"] = False
+
     # 檢查 Fix 未鎖定狀態（有交期但 Fix 空白）
     if fix_col in df.columns:
         df["_has_fix"] = df[fix_col].apply(
@@ -152,17 +179,23 @@ def analyze_backlog(
         total_items = int(len(grp))
         with_deliv = int(grp["_has_deliv"].sum())
         without_deliv = total_items - with_deliv
+        after_stop_cnt = int(grp["_after_stop"].sum())
         unfixed_cnt = int(grp["_unfixed_with_deliv"].sum())
+        max_resp_dt = grp["_resp_dt"].max()
+        min_resp_dt = grp["_resp_dt"].min()
 
-        pi_status = "已發PI" if without_deliv == 0 else "未發PI"
-        if without_deliv == 0:
-            detail_status = "全部有交期"
-        elif with_deliv == 0:
-            detail_status = "全部無交期"
+        # 判定整張訂單 PI 狀態與細分原因
+        if without_deliv > 0:
+            pi_status = "未發PI"
+            detail_status = "全部無交期" if with_deliv == 0 else "部分有交期"
+        elif after_stop_cnt > 0:
+            pi_status = "未發PI"
+            detail_status = "停發日起回覆(全有交期)"
         else:
-            detail_status = "部分有交期"
+            pi_status = "已發PI"
+            detail_status = "全部有交期"
 
-        # 偵測是否為「主單建立後再新增/拆單的子項缺交期」
+        # 偵測實務邊界風險備註
         risk_notes: list[str] = []
         if detail_status == "部分有交期":
             if "Header create date" in grp.columns and "Item create date" in grp.columns:
@@ -173,13 +206,25 @@ def analyze_backlog(
                 ).any()
                 if later_added:
                     risk_notes.append("含事後新增/拆單子項缺交期，建議確認原單是否曾發PI")
+        elif detail_status == "停發日起回覆(全有交期)":
+            if stop_ts is not None and pd.notna(min_resp_dt) and min_resp_dt < stop_ts:
+                risk_notes.append(
+                    f"部分項次早於 {stop_date_label} 已回覆、其餘於 {stop_date_label}(含)後才回覆，建議確認原單是否曾發PI"
+                )
         if unfixed_cnt > 0:
             risk_notes.append(f"有 {unfixed_cnt} 項已押交期但 Fix 未鎖定")
+
+        missing_items_str = (
+            _join_item_ids(grp.loc[~grp["_has_deliv"], item_col]) if item_col in grp.columns else ""
+        )
+        after_stop_items_str = (
+            _join_item_ids(grp.loc[grp["_after_stop"], item_col]) if item_col in grp.columns else ""
+        )
 
         record: dict[str, Any] = {
             order_col: order_id,
             "整張訂單PI狀態": pi_status,
-            "交期完整度": detail_status,
+            "判斷分類": detail_status,
             "客戶名稱": grp["Sold-to Name(F)"].dropna().iloc[0]
             if "Sold-to Name(F)" in grp.columns and grp["Sold-to Name(F)"].notna().any()
             else "",
@@ -187,10 +232,13 @@ def analyze_backlog(
             "訂單建立日": grp["Header create date"].dropna().iloc[0]
             if "Header create date" in grp.columns and grp["Header create date"].notna().any()
             else pd.NaT,
+            "最新回覆日": max_resp_dt,
             "訂單總項數": total_items,
             "有交期項數": with_deliv,
             "缺交期項數": without_deliv,
-            "缺交期Item編號": _join_missing_items(grp, item_col),
+            "停發日起回覆項數": after_stop_cnt,
+            "缺交期Item編號": missing_items_str,
+            "停發日起回覆Item編號": after_stop_items_str,
             "訂單總金額": float(pd.to_numeric(grp["Net value"], errors="coerce").sum())
             if "Net value" in grp.columns
             else 0.0,
@@ -204,9 +252,14 @@ def analyze_backlog(
 
     order_summary = pd.DataFrame(order_records)
 
-    # 排序：未發PI（全部無交期 -> 部分有交期）優先，其次已發PI，同類依訂單編號排序
-    sort_rank = {"全部無交期": 0, "部分有交期": 1, "全部有交期": 2}
-    order_summary["_sort_rank"] = order_summary["交期完整度"].map(sort_rank)
+    # 排序：未發PI（全部無交期 -> 部分有交期 -> 停發日起回覆）優先，其次已發PI
+    sort_rank = {
+        "全部無交期": 0,
+        "部分有交期": 1,
+        "停發日起回覆(全有交期)": 2,
+        "全部有交期": 3,
+    }
+    order_summary["_sort_rank"] = order_summary["判斷分類"].map(sort_rank)
     order_summary = (
         order_summary.sort_values(["_sort_rank", order_col], ascending=[True, True])
         .drop(columns=["_sort_rank"])
@@ -220,34 +273,39 @@ def analyze_backlog(
     merge_cols = [
         order_col,
         "整張訂單PI狀態",
-        "交期完整度",
+        "判斷分類",
         "訂單總項數",
         "缺交期項數",
+        "停發日起回覆項數",
         "Fix未鎖定項數",
     ]
     detail_df = df.merge(order_summary[merge_cols], on=order_col, how="left")
     detail_df["本項有無交期"] = detail_df["_has_deliv"].map({True: "有交期", False: "無交期"})
+    detail_df["本項是否停發日起回覆"] = detail_df["_after_stop"].map({True: "是", False: "否"})
     detail_df["Fix鎖定狀態"] = detail_df.apply(
         lambda r: "已鎖定(X)"
         if r["_has_fix"]
         else ("有交期但未鎖定" if r["_has_deliv"] else "無交期"),
         axis=1,
     )
-    detail_df = detail_df.drop(columns=["_has_deliv", "_has_fix", "_unfixed_with_deliv"])
+    detail_df = detail_df.drop(columns=["_has_deliv", "_resp_dt", "_after_stop", "_has_fix", "_unfixed_with_deliv"])
 
     stats = {
         "source_file": resolved_name,
         "sheet_name": target_sheet,
+        "auto_pi_stop_date": stop_date_label,
         "excluded_rows": excluded_count,
         "valid_line_items": int(len(detail_df)),
         "total_orders": int(len(order_summary)),
         "issued_orders": int((order_summary["整張訂單PI狀態"] == "已發PI").sum()),
         "unissued_orders": int((order_summary["整張訂單PI狀態"] == "未發PI").sum()),
-        "all_missing_orders": int((order_summary["交期完整度"] == "全部無交期").sum()),
-        "partial_missing_orders": int((order_summary["交期完整度"] == "部分有交期").sum()),
+        "all_missing_orders": int((order_summary["判斷分類"] == "全部無交期").sum()),
+        "partial_missing_orders": int((order_summary["判斷分類"] == "部分有交期").sum()),
+        "after_stop_date_orders": int((order_summary["判斷分類"] == "停發日起回覆(全有交期)").sum()),
         "issued_line_items": int((detail_df["整張訂單PI狀態"] == "已發PI").sum()),
         "unissued_line_items": int((detail_df["整張訂單PI狀態"] == "未發PI").sum()),
         "missing_deliv_line_items": int((detail_df["本項有無交期"] == "無交期").sum()),
+        "after_stop_line_items": int((detail_df["本項是否停發日起回覆"] == "是").sum()),
         "unfixed_orders": int(len(unfixed_orders)),
         "unfixed_line_items": int((detail_df["Fix鎖定狀態"] == "有交期但未鎖定").sum()),
     }
@@ -281,7 +339,6 @@ def _write_df_to_sheet(
 
     for row_idx, row_vals in enumerate(df.itertuples(index=False, name=None), start=2):
         for col_idx, val in enumerate(row_vals, start=1):
-            # 處理 pandas NA / NaT
             if pd.isna(val):
                 cell_val = None
             elif isinstance(val, pd.Timestamp):
@@ -293,7 +350,6 @@ def _write_df_to_sheet(
             cell.font = FONT_BODY
             cell.border = BORDER_CELL
 
-            # 格式設定
             col_name = headers[col_idx - 1]
             if isinstance(cell_val, (int, float)) and col_name in ("Net price", "Net value", "訂單總金額"):
                 cell.number_format = "#,##0.00"
@@ -317,13 +373,11 @@ def _write_df_to_sheet(
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="274E13")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    # 自動篩選與凍結窗格
     if len(headers) > 0 and ws.max_row >= 1:
         last_col_letter = get_column_letter(len(headers))
         ws.auto_filter.ref = f"A1:{last_col_letter}{ws.max_row}"
     ws.freeze_panes = "A2"
 
-    # 自動調整欄寬（限制上下界避免過寬）
     for col_idx, col_name in enumerate(headers, start=1):
         max_len = len(str(col_name)) * 1.6
         sample_limit = min(ws.max_row, 200)
@@ -345,10 +399,15 @@ def _build_summary_sheet(
     ws["A1"].font = FONT_TITLE
     ws.merge_cells("A1:D1")
 
+    stop_desc = (
+        f"且所有 Line item 之 Response Date < {stats['auto_pi_stop_date']}（{stats['auto_pi_stop_date']} 起停止自動發PI）"
+        if stats["auto_pi_stop_date"]
+        else "（未啟用 Response Date 停發日規則）"
+    )
     meta_rows = [
         ("來源檔案", stats["source_file"], "讀取工作表", stats["sheet_name"]),
-        ("判斷邏輯", "整張訂單所有 Line item 皆有 Con Deliv. dat → 已發PI；任一缺交期 → 未發PI", "", ""),
-        ("排除非訂單列數", stats["excluded_rows"], "（SAP 合計列或 Sales Doc. 空白列）", ""),
+        ("判斷邏輯", f"整張訂單所有 Line item 皆有 Con Deliv. dat {stop_desc} → 已發PI；否則 → 未發PI", "", ""),
+        ("停止自動發PI起日", stats["auto_pi_stop_date"] or "未啟用", "排除非訂單列數", stats["excluded_rows"]),
     ]
     for idx, row in enumerate(meta_rows, start=3):
         for c_idx, val in enumerate(row, start=1):
@@ -356,7 +415,6 @@ def _build_summary_sheet(
             cell.font = FONT_BOLD if c_idx in (1, 3) else FONT_BODY
     ws.merge_cells("B4:D4")
 
-    # KPI 統計表
     start_row = 7
     kpi_headers = ["指標分類", "項目", "數量", "說明"]
     for c_idx, h in enumerate(kpi_headers, start=1):
@@ -368,14 +426,25 @@ def _build_summary_sheet(
 
     kpi_data = [
         ("訂單層級", "有效訂單總數", stats["total_orders"], "獨立 Sales Doc. 總張數"),
-        ("訂單層級", "已發PI 訂單數", stats["issued_orders"], "整張訂單所有 Line item 皆有交期"),
-        ("訂單層級", "未發PI 訂單數（合計）", stats["unissued_orders"], "任一 Line item 缺交期，詳見「未發PI清單」"),
+        ("訂單層級", "已發PI 訂單數", stats["issued_orders"], "全部有交期且回覆日早於停發日"),
+        ("訂單層級", "未發PI 訂單數（合計）", stats["unissued_orders"], "缺交期或停發日(含)起回覆，詳見「未發PI清單」"),
         ("未發PI細分", "  └ 全部無交期", stats["all_missing_orders"], "整張訂單皆尚未回覆交期"),
         ("未發PI細分", "  └ 部分有交期", stats["partial_missing_orders"], "部分 Line item 已押交期、部分缺交期"),
+        (
+            "未發PI細分",
+            "  └ 停發日起回覆(全有交期)",
+            stats["after_stop_date_orders"],
+            f"全部有交期但含 Response Date >= {stats['auto_pi_stop_date']}" if stats["auto_pi_stop_date"] else "未啟用停發日規則",
+        ),
         ("明細層級", "有效 Line item 總筆數", stats["valid_line_items"], "已排除合計列"),
         ("明細層級", "已發PI 訂單明細筆數", stats["issued_line_items"], "所屬訂單判定為已發PI"),
-        ("明細層級", "未發PI 訂單明細筆數", stats["unissued_line_items"], f"其中缺交期項目共 {stats['missing_deliv_line_items']} 筆"),
-        ("風險複核", "Fix 未鎖定訂單數", stats["unfixed_orders"], f"共 {stats['unfixed_line_items']} 筆有交期但 Fix 空白（目前歸入已發PI）"),
+        (
+            "明細層級",
+            "未發PI 訂單明細筆數",
+            stats["unissued_line_items"],
+            f"缺交期 {stats['missing_deliv_line_items']} 筆；停發日起回覆 {stats['after_stop_line_items']} 筆",
+        ),
+        ("風險複核", "Fix 未鎖定訂單數", stats["unfixed_orders"], f"共 {stats['unfixed_line_items']} 筆有交期但 Fix 空白"),
     ]
     for offset, row_data in enumerate(kpi_data, start=1):
         r = start_row + offset
@@ -386,20 +455,19 @@ def _build_summary_sheet(
             if c_idx == 3:
                 cell.number_format = "#,##0"
                 cell.alignment = Alignment(horizontal="right", vertical="center")
-            if "未發PI 訂單數（合計）" == row_data[1]:
+            if row_data[1] == "未發PI 訂單數（合計）":
                 cell.fill = FILL_UNISSUED
-            elif "已發PI 訂單數" == row_data[1]:
+            elif row_data[1] == "已發PI 訂單數":
                 cell.fill = FILL_ISSUED
-            elif "Fix 未鎖定訂單數" == row_data[1] and stats["unfixed_orders"] > 0:
+            elif row_data[1] == "Fix 未鎖定訂單數" and stats["unfixed_orders"] > 0:
                 cell.fill = FILL_WARN
 
-    # 列出 Fix 未鎖定複核清單
     if not unfixed_orders.empty:
         note_row = start_row + len(kpi_data) + 3
         ws.cell(row=note_row, column=1, value="複核提醒：有交期但 Fix 尚未勾選 X 的訂單").font = FONT_BOLD
         ws.merge_cells(start_row=note_row, start_column=1, end_row=note_row, end_column=4)
 
-        sub_headers = ["Sales Doc.", "客戶名稱", "Fix未鎖定項數", "備註"]
+        sub_headers = ["Sales Doc.", "整張訂單PI狀態", "Fix未鎖定項數", "備註"]
         for c_idx, h in enumerate(sub_headers, start=1):
             cell = ws.cell(row=note_row + 1, column=c_idx, value=h)
             cell.fill = FILL_SUBHEADER
@@ -407,7 +475,7 @@ def _build_summary_sheet(
             cell.border = BORDER_CELL
 
         for idx, rec in enumerate(unfixed_orders.itertuples(index=False), start=note_row + 2):
-            vals = [rec[0], rec[3], rec[12], rec[13]]
+            vals = [rec[0], rec[1], rec[15], rec[16]]
             for c_idx, v in enumerate(vals, start=1):
                 cell = ws.cell(row=idx, column=c_idx, value=v)
                 cell.font = FONT_BODY
@@ -415,9 +483,9 @@ def _build_summary_sheet(
                 cell.border = BORDER_CELL
 
     ws.column_dimensions["A"].width = 18
-    ws.column_dimensions["B"].width = 28
+    ws.column_dimensions["B"].width = 30
     ws.column_dimensions["C"].width = 16
-    ws.column_dimensions["D"].width = 52
+    ws.column_dimensions["D"].width = 56
 
 
 def build_report_workbook(result: dict[str, Any]) -> openpyxl.Workbook:
@@ -471,6 +539,12 @@ def main() -> None:
     parser.add_argument("--sheet", help="指定工作表名稱（預設自動偵測第一個含資料工作表）")
     parser.add_argument("--order-col", default=DEFAULT_ORDER_COL, help=f"訂單編號欄位名稱（預設：{DEFAULT_ORDER_COL}）")
     parser.add_argument("--deliv-col", default=DEFAULT_DELIV_COL, help=f"交期欄位名稱（預設：{DEFAULT_DELIV_COL}）")
+    parser.add_argument("--resp-col", default=DEFAULT_RESP_COL, help=f"回覆日欄位名稱（預設：{DEFAULT_RESP_COL}）")
+    parser.add_argument(
+        "--stop-date",
+        default=DEFAULT_AUTO_PI_STOP_DATE,
+        help=f"停止自動發送 PI 起始日（含當日，YYYY-MM-DD；傳入空字串停用，預設：{DEFAULT_AUTO_PI_STOP_DATE}）",
+    )
     args = parser.parse_args()
 
     input_path = Path(args.input_file) if args.input_file else find_default_input(Path.cwd())
@@ -488,17 +562,20 @@ def main() -> None:
         sheet_name=args.sheet,
         order_col=args.order_col,
         deliv_col=args.deliv_col,
+        resp_col=args.resp_col,
+        auto_pi_stop_date=args.stop_date or None,
     )
     export_report(result, output_path)
 
     s = result["stats"]
     print(f"來源檔案：{s['source_file']}（工作表：{s['sheet_name']}）")
-    print(f"排除非訂單列：{s['excluded_rows']} 筆")
+    print(f"停止自動發PI起日：{s['auto_pi_stop_date'] or '未啟用'} ｜ 排除非訂單列：{s['excluded_rows']} 筆")
     print(f"有效訂單總數：{s['total_orders']} 張（{s['valid_line_items']} 筆 Line item）")
     print(f"  - 已發PI：{s['issued_orders']} 張（{s['issued_line_items']} 筆明細）")
     print(
         f"  - 未發PI：{s['unissued_orders']} 張（{s['unissued_line_items']} 筆明細；"
-        f"全部無交期 {s['all_missing_orders']} 張、部分有交期 {s['partial_missing_orders']} 張）"
+        f"全部無交期 {s['all_missing_orders']} 張、部分有交期 {s['partial_missing_orders']} 張、"
+        f"停發日起回覆 {s['after_stop_date_orders']} 張）"
     )
     print(f"  - 複核提醒（有交期但 Fix 未鎖定）：{s['unfixed_orders']} 張（{s['unfixed_line_items']} 筆明細）")
     print(f"結果已輸出：{output_path}")

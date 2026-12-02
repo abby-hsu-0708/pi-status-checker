@@ -5,9 +5,12 @@
 ## 判斷邏輯
 
 1. 以訂單編號（預設 `Sales Doc.`）為單位分組，檢查整張訂單下的所有 Line item。
-2. 全部 Line item 皆有確認交期（預設 `Con Deliv. dat`）：判定為「已發PI」。
-3. 任一 Line item 缺少確認交期：判定為「未發PI」，並進一步區分為「全部無交期」與「部分有交期」。
-4. 自動排除 `Sales Doc.` 空白之合計列，並額外標記「有交期但 Fix 未鎖定」與「事後新增/拆單子項缺交期」作為複核提醒。
+2. 全部 Line item 皆有確認交期（預設 `Con Deliv. dat`），且所有項次之 `Response Date` 均早於停止自動發送 PI 起始日（預設 `2026-12-01`，含當日視為已停發）：判定為「已發PI」。
+3. 任一 Line item 缺少確認交期，或任一 Line item 的 `Response Date >= 2026-12-01`（含當日）：判定為「未發PI」，並細分為三類：
+   * `全部無交期`
+   * `部分有交期`
+   * `停發日起回覆(全有交期)`
+4. 自動排除 `Sales Doc.` 空白之合計列，並額外標記「有交期但 Fix 未鎖定」與「事後新增/拆單或跨日回覆」作為複核提醒。
 
 ## 本機開發與執行（使用 `uv`）
 
@@ -18,8 +21,8 @@ uv sync
 # 啟動 Streamlit 網頁介面
 uv run streamlit run app.py
 
-# 或使用命令列批次處理
-uv run python check_pi_status.py <Backlog檔案路徑.xlsx>
+# 或使用命令列批次處理（預設停發日為 2026-12-01，可透過 --stop-date 調整）
+uv run python check_pi_status.py <Backlog檔案路徑.xlsx> --stop-date 2026-12-01
 ```
 
 ## 部署至 Streamlit Community Cloud
