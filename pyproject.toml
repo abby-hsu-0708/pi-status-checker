@@ -1,0 +1,10 @@
+[project]
+name = "pi-status-checker"
+version = "0.1.0"
+description = "依據 SAP Backlog 報表判斷整張訂單是否已發人工 PI 的工具"
+requires-python = ">=3.11"
+dependencies = [
+    "openpyxl>=3.1.5",
+    "pandas>=2.2.0",
+    "streamlit>=1.50.0",
+]

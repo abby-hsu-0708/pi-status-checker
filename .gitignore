@@ -1,0 +1,17 @@
+# 虛擬環境與快取
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 機密與業務資料檔案（嚴禁推送至 GitHub）
+*.xlsx
+*.xls
+*.csv
+~$*.xlsx
+.env
+.streamlit/secrets.toml
+
+# 作業系統檔案
+.DS_Store
+Thumbs.db
