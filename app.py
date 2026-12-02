@@ -3,31 +3,36 @@
 from __future__ import annotations
 
 from datetime import date
+import importlib
 from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-from check_pi_status import (
-    ACTION_APPLIED_NEW,
-    ACTION_EXTEND_OR_REPRICE,
-    ACTION_PENDING,
-    ACTION_REPRICE,
-    DEFAULT_AUTO_PI_STOP_DATE,
-    DEFAULT_CUTOFF_SHIP_DATE,
-    DEFAULT_DELIV_COL,
-    DEFAULT_FIX_COL,
-    DEFAULT_ITEM_COL,
-    DEFAULT_MAT_EFFECTIVE_DATE,
-    DEFAULT_MEU_EFFECTIVE_DATE,
-    DEFAULT_NEW_PRICE_DATE,
-    DEFAULT_ORDER_COL,
-    DEFAULT_QUOTE_SAFE_DATE,
-    DEFAULT_RESP_COL,
-    analyze_backlog,
-    export_report_bytes,
-)
+import check_pi_status
+
+# 防止 Streamlit Cloud 熱重載時 sys.modules 仍快取舊版 check_pi_status 模組導致 ImportError
+if not hasattr(check_pi_status, "DEFAULT_NEW_PRICE_DATE"):
+    check_pi_status = importlib.reload(check_pi_status)
+
+ACTION_APPLIED_NEW = check_pi_status.ACTION_APPLIED_NEW
+ACTION_EXTEND_OR_REPRICE = check_pi_status.ACTION_EXTEND_OR_REPRICE
+ACTION_PENDING = check_pi_status.ACTION_PENDING
+ACTION_REPRICE = check_pi_status.ACTION_REPRICE
+DEFAULT_AUTO_PI_STOP_DATE = check_pi_status.DEFAULT_AUTO_PI_STOP_DATE
+DEFAULT_CUTOFF_SHIP_DATE = check_pi_status.DEFAULT_CUTOFF_SHIP_DATE
+DEFAULT_DELIV_COL = check_pi_status.DEFAULT_DELIV_COL
+DEFAULT_FIX_COL = check_pi_status.DEFAULT_FIX_COL
+DEFAULT_ITEM_COL = check_pi_status.DEFAULT_ITEM_COL
+DEFAULT_MAT_EFFECTIVE_DATE = check_pi_status.DEFAULT_MAT_EFFECTIVE_DATE
+DEFAULT_MEU_EFFECTIVE_DATE = check_pi_status.DEFAULT_MEU_EFFECTIVE_DATE
+DEFAULT_NEW_PRICE_DATE = check_pi_status.DEFAULT_NEW_PRICE_DATE
+DEFAULT_ORDER_COL = check_pi_status.DEFAULT_ORDER_COL
+DEFAULT_QUOTE_SAFE_DATE = check_pi_status.DEFAULT_QUOTE_SAFE_DATE
+DEFAULT_RESP_COL = check_pi_status.DEFAULT_RESP_COL
+analyze_backlog = check_pi_status.analyze_backlog
+export_report_bytes = check_pi_status.export_report_bytes
 
 st.set_page_config(
     page_title="人工 PI 與 2027 調價判斷工具",
