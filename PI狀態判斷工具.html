@@ -205,6 +205,9 @@
     .pill-unissued { background: var(--danger-bg); color: var(--danger-text); }
     .pill-issued { background: var(--ok-bg); color: var(--ok-text); }
     .pill-warn { background: var(--warn-bg); color: var(--warn-text); }
+    .pill-extend { background: #ead1dc; color: #741b47; }
+    .kpi-extend { border-left: 4px solid #741b47; }
+    .kpi-extend .value { color: #741b47; }
     .meta-strip {
       font-size: 12px;
       color: var(--muted);
@@ -234,8 +237,8 @@
   <div class="container">
     <header>
       <div>
-        <h1>人工 PI 狀態判斷工具</h1>
-        <p>判斷邏輯：同一張訂單（Sales Doc.）所有 Line item 皆有交期（Con Deliv. dat）且 Response Date 早於停發日（預設 2026-12-01）→ 已發PI；否則 → 未發PI</p>
+        <h1>人工 PI 與 2027 調價／報價效期判斷工具</h1>
+        <p>同時判斷：整張訂單是否已發人工 PI（含 12/1 停發日規則）與 2027 需改新價／報價效期延長（新價生效日 2027-02-01，Pricing Date >= 2027-02-01 免改價）</p>
       </div>
       <div class="badge-offline">本機離線運算・資料不上傳雲端</div>
     </header>
@@ -243,33 +246,45 @@
     <section class="panel">
       <div id="dropzone" class="dropzone">
         <strong>點擊選擇或拖曳 SAP Backlog Excel 檔（.xlsx）至此</strong>
-        <div class="hint">自動排除 Sales Doc. 空白之 SAP 合計列，處理完成後可直接匯出多工作表 Excel 報表</div>
+        <div class="hint">自動排除 Sales Doc. 空白之 SAP 合計列，處理完成後可直接匯出 5 工作表完整判斷報表</div>
         <input id="fileInput" type="file" accept=".xlsx" class="hidden" />
       </div>
 
       <div class="config-bar">
         <div class="field">
-          <label for="stopDateInput">停止自動發PI起日（含當日）</label>
+          <label for="stopDateInput">停止自動發PI起日（含）</label>
           <input id="stopDateInput" type="date" value="2026-12-01" />
         </div>
         <div class="field">
-          <label for="orderColInput">訂單編號欄位名稱</label>
+          <label for="newPriceDateInput">新價格生效日（含）</label>
+          <input id="newPriceDateInput" type="date" value="2027-02-01" />
+        </div>
+        <div class="field">
+          <label for="cutoffShipDateInput">舊價交期截止日（含）</label>
+          <input id="cutoffShipDateInput" type="date" value="2027-06-30" />
+        </div>
+        <div class="field">
+          <label for="quoteSafeDateInput">報價安全效期起日（含）</label>
+          <input id="quoteSafeDateInput" type="date" value="2027-03-01" />
+        </div>
+        <div class="field">
+          <label for="orderColInput">訂單編號欄位</label>
           <input id="orderColInput" type="text" value="Sales Doc." />
         </div>
         <div class="field">
-          <label for="delivColInput">交期欄位名稱</label>
+          <label for="delivColInput">交期欄位</label>
           <input id="delivColInput" type="text" value="Con Deliv. dat" />
         </div>
         <div class="field">
-          <label for="respColInput">回覆日欄位名稱</label>
+          <label for="respColInput">回覆日欄位</label>
           <input id="respColInput" type="text" value="Response Date" />
         </div>
         <div class="field">
-          <label for="itemColInput">項次欄位名稱</label>
+          <label for="itemColInput">項次欄位</label>
           <input id="itemColInput" type="text" value="Item" />
         </div>
         <div class="field">
-          <label for="fixColInput">鎖定標記欄位名稱</label>
+          <label for="fixColInput">鎖定標記欄位</label>
           <input id="fixColInput" type="text" value="Fix" />
         </div>
         <button id="recalcBtn" class="btn btn-secondary" disabled>套用設定並重新計算</button>
@@ -296,10 +311,20 @@
           <div id="kpiUnissued" class="value">0</div>
           <div id="kpiUnissuedSub" class="sub">全無 0 / 部分 0 / 停發日起 0</div>
         </div>
+        <div class="kpi-card kpi-unissued">
+          <div class="label">2027 需改新價（無報價單）</div>
+          <div id="kpiReprice" class="value">0</div>
+          <div id="kpiRepriceSub" class="sub">涉及 0 張訂單</div>
+        </div>
+        <div class="kpi-card kpi-extend">
+          <div class="label">需延長效期 / 改新價（有報價單）</div>
+          <div id="kpiExtend" class="value">0</div>
+          <div id="kpiExtendSub" class="sub">涉及 0 張訂單</div>
+        </div>
         <div class="kpi-card kpi-warn">
-          <div class="label">Fix 未鎖定複核</div>
-          <div id="kpiUnfixed" class="value">0</div>
-          <div id="kpiUnfixedSub" class="sub">有交期但 Fix 空白</div>
+          <div class="label">2027 待回單 / 待查效期</div>
+          <div id="kpiPendingPrice" class="value">0</div>
+          <div id="kpiPendingPriceSub" class="sub">涉及 0 張訂單｜已套用新價 0 筆</div>
         </div>
       </div>
 
@@ -307,6 +332,7 @@
         <div class="toolbar">
           <div class="tabs">
             <button class="tab active" data-tab="unissued">未發PI 清單</button>
+            <button class="tab" data-tab="priceAction">需改新價 / 延長效期</button>
             <button class="tab" data-tab="all">全部訂單彙總</button>
             <button class="tab" data-tab="unfixed">Fix 未鎖定複核</button>
             <button class="tab" data-tab="missingItems">未發PI 觸發明細</button>
@@ -696,10 +722,104 @@
       });
     }
 
+    const ACTION_REPRICE = "需改新價";
+    const ACTION_EXTEND_OR_REPRICE = "需延長報價效期 / 改新價";
+    const ACTION_PENDING = "待回單 / 待查效期";
+    const ACTION_APPLIED_NEW = "免改價（已套用新價）";
+    const ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）";
+
+    function mapRbu(dcVal) {
+      if (!isNonEmpty(dcVal)) return "MAT";
+      const code = String(dcVal).trim().replace(/\.0$/, "");
+      return ({ "11": "MAT", "12": "MCN", "13": "MUS", "14": "MEU" })[code] || code;
+    }
+
+    function isValidQuotation(quoteVal) {
+      if (!isNonEmpty(quoteVal)) return false;
+      const s = String(quoteVal).trim().replace(/\.0$/, "");
+      return s.length === 14 && s.startsWith("20");
+    }
+
+    function evaluateLinePriceRule(params) {
+      const {
+        rbu, orderDate, pricingDate, needDate, confirmDate,
+        hasQuotation, quoteValidDate,
+        matEffDate, meuEffDate, newPriceDate, cutoffShipDate, quoteSafeDate,
+      } = params;
+      const effDate = rbu === "MEU" ? meuEffDate : matEffDate;
+      const newPriceStr = newPriceDate.replace(/-/g, "/");
+      const cutoffStr = cutoffShipDate.replace(/-/g, "/");
+      const safeStr = quoteSafeDate.replace(/-/g, "/");
+
+      const hasAppliedNewPrice = Boolean(pricingDate && pricingDate >= newPriceDate);
+      const isShipOverdue = Boolean((needDate && needDate > cutoffShipDate) || (confirmDate && confirmDate > cutoffShipDate));
+      const isPendingConfirm = !isShipOverdue && !confirmDate;
+
+      if (orderDate && orderDate < effDate) {
+        if (rbu === "MEU" && orderDate >= matEffDate) {
+          return { action: ACTION_KEEP_OLD, desc: "0. MEU 寬限期入單（維持舊價）" };
+        }
+        return { action: ACTION_KEEP_OLD, desc: "0. 生效日前入單（維持舊價）" };
+      }
+
+      if (hasQuotation) {
+        if (quoteValidDate && quoteValidDate >= quoteSafeDate) {
+          return { action: ACTION_KEEP_OLD, desc: `B-1. 有報價單｜效期 >= ${safeStr}（維持報價價）` };
+        }
+        if (quoteValidDate && quoteValidDate < quoteSafeDate) {
+          if (isShipOverdue) {
+            if (hasAppliedNewPrice) {
+              return { action: ACTION_APPLIED_NEW, desc: `B-2p. 有報價單｜已套用新價（Pricing Date >= ${newPriceStr}）` };
+            }
+            return {
+              action: ACTION_EXTEND_OR_REPRICE,
+              desc: `B-2. 有報價單｜效期 < ${safeStr} 且交期 > ${cutoffStr}（需延長效期至 >= ${safeStr} 或改新價）`,
+            };
+          }
+          if (isPendingConfirm) {
+            return { action: ACTION_PENDING, desc: `B-2w. 有報價單｜效期 < ${safeStr} 尚未回單（待確認交期）` };
+          }
+          return { action: ACTION_KEEP_OLD, desc: `B-1b. 有報價單｜效期 < ${safeStr} 且交期 <= ${cutoffStr}（維持報價價）` };
+        }
+        if (isShipOverdue) {
+          if (hasAppliedNewPrice) {
+            return { action: ACTION_APPLIED_NEW, desc: `B-3p. 有報價單｜已套用新價（Pricing Date >= ${newPriceStr}）` };
+          }
+          return { action: ACTION_PENDING, desc: `B-3. 有報價單｜查無效期且交期 > ${cutoffStr}（待確認效期）` };
+        }
+        if (isPendingConfirm) {
+          return { action: ACTION_PENDING, desc: "B-3w. 有報價單｜查無效期且尚未回單（待確認交期與效期）" };
+        }
+        return { action: ACTION_KEEP_OLD, desc: `B-1c. 有報價單｜交期 <= ${cutoffStr}（維持報價價）` };
+      }
+
+      const isNewPriceOrder = Boolean(orderDate && orderDate >= newPriceDate);
+      if (isNewPriceOrder || isShipOverdue) {
+        if (hasAppliedNewPrice) {
+          return { action: ACTION_APPLIED_NEW, desc: `A-4. 無報價單｜已套用新價（Pricing Date >= ${newPriceStr}）` };
+        }
+        if (isNewPriceOrder) {
+          return { action: ACTION_REPRICE, desc: `A-3. 無報價單｜${newPriceStr} 起入單且 Pricing Date < ${newPriceStr}（需改新價）` };
+        }
+        return { action: ACTION_REPRICE, desc: `A-2. 無報價單｜過渡期交期 > ${cutoffStr} 且 Pricing Date < ${newPriceStr}（需改新價）` };
+      }
+
+      if (isPendingConfirm) {
+        return { action: ACTION_PENDING, desc: "A-2w. 無報價單｜過渡期尚未回單（待確認交期）" };
+      }
+      return { action: ACTION_KEEP_OLD, desc: `A-1. 無報價單｜過渡期交期 <= ${cutoffStr}（維持現價）` };
+    }
+
     function analyzeData(parsed, cfg) {
       const { headers, rows, sheetName } = parsed;
       const stopDate = cfg.stopDate ? normalizeIsoDate(cfg.stopDate) : "";
+      const matEffDate = normalizeIsoDate(cfg.matEffDate || "2026-12-01") || "2026-12-01";
+      const meuEffDate = normalizeIsoDate(cfg.meuEffDate || "2026-12-05") || "2026-12-05";
+      const newPriceDate = normalizeIsoDate(cfg.newPriceDate || "2027-02-01") || "2027-02-01";
+      const cutoffShipDate = normalizeIsoDate(cfg.cutoffShipDate || "2027-06-30") || "2027-06-30";
+      const quoteSafeDate = normalizeIsoDate(cfg.quoteSafeDate || "2027-03-01") || "2027-03-01";
       const respCol = cfg.respCol || "Response Date";
+
       const requiredCols = [cfg.orderCol, cfg.delivCol];
       if (stopDate) requiredCols.push(respCol);
       const missing = requiredCols.filter((c) => !headers.includes(c));
@@ -716,10 +836,34 @@
           continue;
         }
         const hasDeliv = isNonEmpty(row[cfg.delivCol]);
+        const confirmIso = normalizeIsoDate(row[cfg.delivCol]);
         const respIso = headers.includes(respCol) ? normalizeIsoDate(row[respCol]) : "";
         const afterStop = Boolean(stopDate && respIso && respIso >= stopDate);
         const hasFix = headers.includes(cfg.fixCol) && isNonEmpty(row[cfg.fixCol]) && String(row[cfg.fixCol]).trim().toUpperCase() === "X";
         const unfixedWithDeliv = hasDeliv && !hasFix;
+
+        const rbu = headers.includes("DC") ? mapRbu(row["DC"]) : "MAT";
+        const orderDateIso = normalizeIsoDate(row["Header create date"]);
+        const pricingDateIso = normalizeIsoDate(row["Pricing Date"]);
+        const needDateIso = normalizeIsoDate(row["Need by date"]);
+        const hasQuote = headers.includes("CRM Quotation") && isValidQuotation(row["CRM Quotation"]);
+        const quoteValidIso = normalizeIsoDate(row["Quotation Valid to"]);
+
+        const priceEval = evaluateLinePriceRule({
+          rbu,
+          orderDate: orderDateIso,
+          pricingDate: pricingDateIso,
+          needDate: needDateIso,
+          confirmDate: confirmIso,
+          hasQuotation: hasQuote,
+          quoteValidDate: quoteValidIso,
+          matEffDate,
+          meuEffDate,
+          newPriceDate,
+          cutoffShipDate,
+          quoteSafeDate,
+        });
+
         validRows.push({
           raw: row,
           orderId,
@@ -729,6 +873,11 @@
           afterStop,
           hasFix,
           unfixedWithDeliv,
+          rbu,
+          orderDateIso,
+          hasQuote,
+          priceAction: priceEval.action,
+          priceDesc: priceEval.desc,
         });
       }
 
@@ -744,10 +893,15 @@
         let withDeliv = 0;
         let afterStopCnt = 0;
         let unfixedCnt = 0;
+        let repriceCnt = 0;
+        let extendCnt = 0;
+        let pendingPriceCnt = 0;
+        let appliedNewCnt = 0;
         let totalNetValue = 0;
         const poSet = new Set();
         const missingItems = [];
         const afterStopItems = [];
+        const priceActionItems = [];
         let soldTo = "";
         let headerCreate = "";
         let curr = "";
@@ -763,6 +917,18 @@
             if (item.itemId) afterStopItems.push(item.itemId);
           }
           if (item.unfixedWithDeliv) unfixedCnt++;
+          if (item.priceAction === ACTION_REPRICE) {
+            repriceCnt++;
+            if (item.itemId) priceActionItems.push(item.itemId);
+          } else if (item.priceAction === ACTION_EXTEND_OR_REPRICE) {
+            extendCnt++;
+            if (item.itemId) priceActionItems.push(item.itemId);
+          } else if (item.priceAction === ACTION_PENDING) {
+            pendingPriceCnt++;
+          } else if (item.priceAction === ACTION_APPLIED_NEW) {
+            appliedNewCnt++;
+          }
+
           if (item.respIso) {
             if (!maxResp || item.respIso > maxResp) maxResp = item.respIso;
             if (!minResp || item.respIso < minResp) minResp = item.respIso;
@@ -770,7 +936,7 @@
 
           const r = item.raw;
           if (!soldTo && isNonEmpty(r["Sold-to Name(F)"])) soldTo = String(r["Sold-to Name(F)"]).trim();
-          if (!headerCreate && isNonEmpty(r["Header create date"])) headerCreate = String(r["Header create date"]).trim();
+          if (!headerCreate && item.orderDateIso) headerCreate = item.orderDateIso;
           if (!curr && isNonEmpty(r["Curr."])) curr = String(r["Curr."]).trim();
           if (isNonEmpty(r["PO No."])) poSet.add(String(r["PO No."]).trim());
           const nv = Number(r["Net value"]);
@@ -797,6 +963,14 @@
           detailStatus = "全部有交期";
         }
 
+        let orderPriceAction;
+        if (repriceCnt > 0 && extendCnt > 0) orderPriceAction = "需改新價 + 需延長效期";
+        else if (repriceCnt > 0) orderPriceAction = ACTION_REPRICE;
+        else if (extendCnt > 0) orderPriceAction = ACTION_EXTEND_OR_REPRICE;
+        else if (pendingPriceCnt > 0) orderPriceAction = ACTION_PENDING;
+        else if (appliedNewCnt > 0) orderPriceAction = ACTION_APPLIED_NEW;
+        else orderPriceAction = ACTION_KEEP_OLD;
+
         const riskNotes = [];
         if (detailStatus === "部分有交期" && hasLaterAddedMissing) {
           riskNotes.push("含事後新增/拆單子項缺交期，建議確認原單是否曾發PI");
@@ -806,11 +980,16 @@
         if (unfixedCnt > 0) {
           riskNotes.push(`有 ${unfixedCnt} 項已押交期但 Fix 未鎖定`);
         }
+        if (repriceCnt > 0 || extendCnt > 0) {
+          riskNotes.push(`含改價/延長效期項目（改新價 ${repriceCnt}、延長效期 ${extendCnt}）`);
+        }
 
         orderSummary.push({
           orderId,
+          rbu: group[0].rbu,
           piStatus,
           detailStatus,
+          orderPriceAction,
           soldTo,
           poNo: Array.from(poSet).sort().join(", "),
           headerCreate,
@@ -819,8 +998,13 @@
           withDeliv,
           withoutDeliv,
           afterStopCnt,
+          repriceCnt,
+          extendCnt,
+          pendingPriceCnt,
+          appliedNewCnt,
           missingItems: sortItemIds(missingItems).join(", "),
           afterStopItems: sortItemIds(afterStopItems).join(", "),
+          priceActionItems: sortItemIds(priceActionItems).join(", "),
           totalNetValue: Math.round(totalNetValue * 100) / 100,
           curr,
           unfixedCnt,
@@ -836,8 +1020,13 @@
         const o = orderLookup.get(rec.orderId);
         return {
           ...rec.raw,
+          "調價處置": rec.priceAction,
+          "調價規則明細": rec.priceDesc,
+          "是否專案報價": rec.hasQuote ? "有報價單" : "無報價單",
+          "區域(RBU)": rec.rbu,
           "整張訂單PI狀態": o.piStatus,
-          "判斷分類": o.detailStatus,
+          "PI判斷分類": o.detailStatus,
+          "訂單調價處置": o.orderPriceAction,
           "訂單總項數": o.totalItems,
           "缺交期項數": o.withoutDeliv,
           "停發日起回覆項數": o.afterStopCnt,
@@ -847,6 +1036,17 @@
           "Fix鎖定狀態": rec.hasFix ? "已鎖定(X)" : (rec.hasDeliv ? "有交期但未鎖定" : "無交期"),
         };
       });
+
+      const actionRank = {
+        [ACTION_REPRICE]: 0,
+        [ACTION_EXTEND_OR_REPRICE]: 1,
+        [ACTION_PENDING]: 2,
+        [ACTION_APPLIED_NEW]: 3,
+        [ACTION_KEEP_OLD]: 4,
+      };
+      const priceActionRows = detailRows
+        .filter((r) => [ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE, ACTION_PENDING].includes(r["調價處置"]))
+        .sort((a, b) => (actionRank[a["調價處置"]] - actionRank[b["調價處置"]]) || String(a[cfg.orderCol]).localeCompare(String(b[cfg.orderCol])));
 
       const unissuedOrders = orderSummary.filter((o) => o.piStatus === "未發PI");
       const unfixedOrders = orderSummary.filter((o) => o.unfixedCnt > 0);
@@ -859,6 +1059,11 @@
       const stats = {
         sheetName,
         autoPiStopDate: stopDate || null,
+        matEffectiveDate: matEffDate,
+        meuEffectiveDate: meuEffDate,
+        newPriceDate,
+        cutoffShipDate,
+        quoteSafeDate,
         excludedRows,
         validLineItems: detailRows.length,
         totalOrders: orderSummary.length,
@@ -873,6 +1078,14 @@
         afterStopLineItems: afterStopLineItems.length,
         unfixedOrders: unfixedOrders.length,
         unfixedLineItems: detailRows.filter((r) => r["Fix鎖定狀態"] === "有交期但未鎖定").length,
+        repriceItems: detailRows.filter((r) => r["調價處置"] === ACTION_REPRICE).length,
+        extendQuoteItems: detailRows.filter((r) => r["調價處置"] === ACTION_EXTEND_OR_REPRICE).length,
+        pendingPriceItems: detailRows.filter((r) => r["調價處置"] === ACTION_PENDING).length,
+        appliedNewPriceItems: detailRows.filter((r) => r["調價處置"] === ACTION_APPLIED_NEW).length,
+        keepOldPriceItems: detailRows.filter((r) => r["調價處置"] === ACTION_KEEP_OLD).length,
+        repriceOrders: orderSummary.filter((o) => o.repriceCnt > 0).length,
+        extendQuoteOrders: orderSummary.filter((o) => o.extendCnt > 0).length,
+        pendingPriceOrders: orderSummary.filter((o) => o.pendingPriceCnt > 0).length,
       };
 
       return {
@@ -884,6 +1097,7 @@
         orderSummary,
         unissuedOrders,
         unfixedOrders,
+        priceActionRows,
         missingLineItems,
         triggerLineItems,
         detailRows,
@@ -960,31 +1174,44 @@
       const summaryRows = [
         ["檔案資訊", "來源檔案", sourceFileName, `工作表：${s.sheetName}（排除非訂單列 ${s.excludedRows} 筆）`],
         ["規則參數", "停止自動發PI起日", s.autoPiStopDate || "未啟用", "Response Date >= 此日期（含當日）判定為未發PI"],
-        ["訂單層級", "有效訂單總數", s.totalOrders, "獨立訂單總張數"],
-        ["訂單層級", "已發PI 訂單數", s.issuedOrders, "全部有交期且回覆日早於停發日"],
-        ["訂單層級", "未發PI 訂單數（合計）", s.unissuedOrders, "缺交期或停發日(含)起回覆，詳見「未發PI清單」"],
-        ["未發PI細分", "全部無交期", s.allMissingOrders, "整張訂單皆尚未回覆交期"],
-        ["未發PI細分", "部分有交期", s.partialMissingOrders, "部分 Line item 已押交期、部分缺交期"],
-        ["未發PI細分", "停發日起回覆(全有交期)", s.afterStopDateOrders, s.autoPiStopDate ? `全部有交期但含 Response Date >= ${s.autoPiStopDate}` : "未啟用停發日規則"],
-        ["明細層級", "有效 Line item 總筆數", s.validLineItems, "已排除 SAP 合計列"],
-        ["明細層級", "已發PI 訂單明細筆數", s.issuedLineItems, "所屬訂單判定為已發PI"],
-        ["明細層級", "未發PI 訂單明細筆數", s.unissuedLineItems, `缺交期 ${s.missingDelivLineItems} 筆；停發日起回覆 ${s.afterStopLineItems} 筆`],
+        ["規則參數", "2027 新價生效日 / 舊價交期截止日", `${s.newPriceDate} / ${s.cutoffShipDate}`, `報價安全效期 >= ${s.quoteSafeDate}`],
+        ["人工PI｜訂單", "有效訂單總數", s.totalOrders, `共 ${s.validLineItems} 筆 Line item`],
+        ["人工PI｜訂單", "已發PI 訂單數", s.issuedOrders, "全部有交期且回覆日早於停發日"],
+        ["人工PI｜訂單", "未發PI 訂單數（合計）", s.unissuedOrders, `全無 ${s.allMissingOrders} / 部分 ${s.partialMissingOrders} / 停發日起 ${s.afterStopDateOrders}`],
+        ["2027調價｜明細", "需改新價（無報價單）", s.repriceItems, `涉及 ${s.repriceOrders} 張訂單｜Pricing Date < ${s.newPriceDate}`],
+        ["2027調價｜明細", "需延長報價效期 / 改新價（有報價單）", s.extendQuoteItems, `涉及 ${s.extendQuoteOrders} 張訂單｜效期 < ${s.quoteSafeDate} 且交期 > ${s.cutoffShipDate}`],
+        ["2027調價｜明細", "待回單 / 待查效期", s.pendingPriceItems, `涉及 ${s.pendingPriceOrders} 張訂單`],
+        ["2027調價｜明細", "免改價（已套用新價）", s.appliedNewPriceItems, `Pricing Date >= ${s.newPriceDate}`],
+        ["2027調價｜明細", "免改價（維持舊價 / 報價價）", s.keepOldPriceItems, "符合舊價規則或報價效期 >= 安全效期日"],
         ["風險複核", "Fix 未鎖定訂單數", s.unfixedOrders, `共 ${s.unfixedLineItems} 筆有交期但 Fix 空白`],
       ];
 
       const orderCols = [
-        analysis.orderCol, "整張訂單PI狀態", "判斷分類", "客戶名稱", "PO No.", "訂單建立日", "最新回覆日",
-        "訂單總項數", "有交期項數", "缺交期項數", "停發日起回覆項數", "缺交期Item編號", "停發日起回覆Item編號",
+        analysis.orderCol, "區域(RBU)", "整張訂單PI狀態", "PI判斷分類", "訂單調價處置", "客戶名稱", "PO No.",
+        "訂單建立日", "最新回覆日", "訂單總項數", "有交期項數", "缺交期項數", "停發日起回覆項數",
+        "需改新價項數", "需延長效期項數", "待回單/查效期項數", "已套用新價項數",
+        "缺交期Item編號", "停發日起回覆Item編號", "需改價/延長效期Item",
         "訂單總金額", "幣別", "Fix未鎖定項數", "風險備註",
       ];
       const mapOrderRow = (o) => [
-        o.orderId, o.piStatus, o.detailStatus, o.soldTo, o.poNo, o.headerCreate, o.maxResp,
-        o.totalItems, o.withDeliv, o.withoutDeliv, o.afterStopCnt, o.missingItems, o.afterStopItems,
+        o.orderId, o.rbu, o.piStatus, o.detailStatus, o.orderPriceAction, o.soldTo, o.poNo,
+        o.headerCreate, o.maxResp, o.totalItems, o.withDeliv, o.withoutDeliv, o.afterStopCnt,
+        o.repriceCnt, o.extendCnt, o.pendingPriceCnt, o.appliedNewCnt,
+        o.missingItems, o.afterStopItems, o.priceActionItems,
         o.totalNetValue, o.curr, o.unfixedCnt, o.riskNotes,
       ];
 
+      const priceActionCols = [
+        "調價處置", "調價規則明細", "整張訂單PI狀態", "區域(RBU)", analysis.orderCol, "Item",
+        "Sold-to Name(F)", "PO No.", "Model", "Order Quantity", "Net value", "Curr.",
+        "是否專案報價", "CRM Quotation", "Quotation Valid to",
+        "Header create date", "Pricing Date", "Need by date", analysis.delivCol, analysis.respCol,
+      ];
+      const priceActionMatrix = analysis.priceActionRows.map((r) => priceActionCols.map((col) => r[col] ?? ""));
+
       const extraDetailCols = [
-        "整張訂單PI狀態", "判斷分類", "訂單總項數", "缺交期項數", "停發日起回覆項數",
+        "調價處置", "調價規則明細", "是否專案報價", "區域(RBU)",
+        "整張訂單PI狀態", "PI判斷分類", "訂單調價處置", "訂單總項數", "缺交期項數", "停發日起回覆項數",
         "Fix未鎖定項數", "本項有無交期", "本項是否停發日起回覆", "Fix鎖定狀態",
       ];
       const detailCols = [...analysis.headers, ...extraDetailCols];
@@ -992,9 +1219,10 @@
 
       const sheets = [
         { name: "統計摘要", xml: buildWorksheetXml(summaryCols, summaryRows, { addAutoFilter: false }) },
-        { name: "未發PI清單", xml: buildWorksheetXml(orderCols, analysis.unissuedOrders.map(mapOrderRow), { statusColIdx: 1 }) },
-        { name: "全部訂單彙總", xml: buildWorksheetXml(orderCols, analysis.orderSummary.map(mapOrderRow), { statusColIdx: 1 }) },
-        { name: "原始明細_含PI狀態", xml: buildWorksheetXml(detailCols, detailMatrix, { statusColIdx: analysis.headers.length }) },
+        { name: "未發PI清單", xml: buildWorksheetXml(orderCols, analysis.unissuedOrders.map(mapOrderRow), { statusColIdx: 2 }) },
+        { name: "需改新價與效期延長清單", xml: buildWorksheetXml(priceActionCols, priceActionMatrix, { statusColIdx: 2 }) },
+        { name: "全部訂單彙總", xml: buildWorksheetXml(orderCols, analysis.orderSummary.map(mapOrderRow), { statusColIdx: 2 }) },
+        { name: "原始明細_含PI與調價狀態", xml: buildWorksheetXml(detailCols, detailMatrix, { statusColIdx: analysis.headers.length + 4 }) },
       ];
 
       const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1078,6 +1306,9 @@
       dropzone: document.getElementById("dropzone"),
       fileInput: document.getElementById("fileInput"),
       stopDate: document.getElementById("stopDateInput"),
+      newPriceDate: document.getElementById("newPriceDateInput"),
+      cutoffShipDate: document.getElementById("cutoffShipDateInput"),
+      quoteSafeDate: document.getElementById("quoteSafeDateInput"),
       orderCol: document.getElementById("orderColInput"),
       delivCol: document.getElementById("delivColInput"),
       respCol: document.getElementById("respColInput"),
@@ -1093,8 +1324,12 @@
       kpiIssuedSub: document.getElementById("kpiIssuedSub"),
       kpiUnissued: document.getElementById("kpiUnissued"),
       kpiUnissuedSub: document.getElementById("kpiUnissuedSub"),
-      kpiUnfixed: document.getElementById("kpiUnfixed"),
-      kpiUnfixedSub: document.getElementById("kpiUnfixedSub"),
+      kpiReprice: document.getElementById("kpiReprice"),
+      kpiRepriceSub: document.getElementById("kpiRepriceSub"),
+      kpiExtend: document.getElementById("kpiExtend"),
+      kpiExtendSub: document.getElementById("kpiExtendSub"),
+      kpiPendingPrice: document.getElementById("kpiPendingPrice"),
+      kpiPendingPriceSub: document.getElementById("kpiPendingPriceSub"),
       searchInput: document.getElementById("searchInput"),
       copyUnissuedBtn: document.getElementById("copyUnissuedBtn"),
       exportXlsxBtn: document.getElementById("exportXlsxBtn"),
@@ -1132,6 +1367,9 @@
       try {
         currentAnalysis = analyzeData(currentParsed, {
           stopDate: els.stopDate.value.trim(),
+          newPriceDate: els.newPriceDate.value.trim(),
+          cutoffShipDate: els.cutoffShipDate.value.trim(),
+          quoteSafeDate: els.quoteSafeDate.value.trim(),
           orderCol: els.orderCol.value.trim(),
           delivCol: els.delivCol.value.trim(),
           respCol: els.respCol.value.trim(),
@@ -1153,7 +1391,8 @@
         <span><strong>檔案：</strong>${escapeHtml(currentFileName)}</span>
         <span><strong>工作表：</strong>${escapeHtml(s.sheetName)}</span>
         <span><strong>停止自動發PI起日：</strong>${escapeHtml(s.autoPiStopDate || "未啟用")}</span>
-        <span><strong>已排除非訂單列（合計列/空白）：</strong>${s.excludedRows} 筆</span>
+        <span><strong>新價生效日：</strong>${escapeHtml(s.newPriceDate)}</span>
+        <span><strong>已排除非訂單列：</strong>${s.excludedRows} 筆</span>
       `;
       els.kpiTotal.textContent = s.totalOrders.toLocaleString();
       els.kpiTotalSub.textContent = `共 ${s.validLineItems.toLocaleString()} 筆 Line item`;
@@ -1161,23 +1400,66 @@
       els.kpiIssuedSub.textContent = `共 ${s.issuedLineItems.toLocaleString()} 筆明細`;
       els.kpiUnissued.textContent = s.unissuedOrders.toLocaleString();
       els.kpiUnissuedSub.textContent = `全無 ${s.allMissingOrders} / 部分 ${s.partialMissingOrders} / 停發日起 ${s.afterStopDateOrders}`;
-      els.kpiUnfixed.textContent = s.unfixedOrders.toLocaleString();
-      els.kpiUnfixedSub.textContent = `共 ${s.unfixedLineItems} 筆有交期但 Fix 空白`;
+      els.kpiReprice.textContent = `${s.repriceItems.toLocaleString()} 筆`;
+      els.kpiRepriceSub.textContent = `涉及 ${s.repriceOrders} 張訂單`;
+      els.kpiExtend.textContent = `${s.extendQuoteItems.toLocaleString()} 筆`;
+      els.kpiExtendSub.textContent = `涉及 ${s.extendQuoteOrders} 張訂單`;
+      els.kpiPendingPrice.textContent = `${s.pendingPriceItems.toLocaleString()} 筆`;
+      els.kpiPendingPriceSub.textContent = `涉及 ${s.pendingPriceOrders} 張訂單｜已套用新價 ${s.appliedNewPriceItems} 筆`;
+    }
+
+    function pricePillClass(action) {
+      if (action === ACTION_REPRICE || action === "需改新價 + 需延長效期") return "pill-unissued";
+      if (action === ACTION_EXTEND_OR_REPRICE) return "pill-extend";
+      if (action === ACTION_PENDING) return "pill-warn";
+      return "pill-issued";
     }
 
     function renderTable() {
       if (!currentAnalysis) return;
       const kw = els.searchInput.value.trim().toLowerCase();
 
+      if (activeTab === "priceAction") {
+        const cols = [
+          "調價處置", "調價規則明細", "整張訂單PI狀態", currentAnalysis.orderCol, "Item",
+          "Sold-to Name(F)", "Model", "CRM Quotation", "Quotation Valid to",
+          "Header create date", "Pricing Date", "Need by date", currentAnalysis.delivCol,
+        ];
+        els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
+        const rows = currentAnalysis.priceActionRows.filter((r) => {
+          if (!kw) return true;
+          return [r[currentAnalysis.orderCol], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["CRM Quotation"], r["調價處置"], r["調價規則明細"]]
+            .some((v) => String(v ?? "").toLowerCase().includes(kw));
+        });
+        els.tableBody.innerHTML = rows.length
+          ? rows.map((r) => `<tr>
+              <td><span class="pill ${pricePillClass(r["調價處置"])}">${escapeHtml(r["調價處置"])}</span></td>
+              <td class="wrap">${escapeHtml(r["調價規則明細"])}</td>
+              <td><span class="pill ${r["整張訂單PI狀態"] === "未發PI" ? "pill-unissued" : "pill-issued"}">${escapeHtml(r["整張訂單PI狀態"])}</span></td>
+              <td><strong>${escapeHtml(r[currentAnalysis.orderCol])}</strong></td>
+              <td>${escapeHtml(r["Item"])}</td>
+              <td class="wrap">${escapeHtml(r["Sold-to Name(F)"])}</td>
+              <td>${escapeHtml(r["Model"])}</td>
+              <td>${escapeHtml(r["CRM Quotation"])}</td>
+              <td>${escapeHtml(r["Quotation Valid to"])}</td>
+              <td>${escapeHtml(r["Header create date"])}</td>
+              <td>${escapeHtml(r["Pricing Date"])}</td>
+              <td>${escapeHtml(r["Need by date"])}</td>
+              <td>${escapeHtml(r[currentAnalysis.delivCol])}</td>
+            </tr>`).join("")
+          : `<tr><td colspan="${cols.length}" style="text-align:center;color:#5b6777;padding:24px;">查無符合條件的資料</td></tr>`;
+        return;
+      }
+
       if (activeTab === "missingItems") {
         const cols = [
           currentAnalysis.orderCol, "Item", "Sold-to Name(F)", "PO No.", "Model",
-          "Order Quantity", "Net value", currentAnalysis.delivCol, currentAnalysis.respCol, "判斷分類",
+          "Order Quantity", "Net value", currentAnalysis.delivCol, currentAnalysis.respCol, "PI判斷分類", "調價處置",
         ];
         els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
         const rows = currentAnalysis.triggerLineItems.filter((r) => {
           if (!kw) return true;
-          return [r[currentAnalysis.orderCol], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["判斷分類"]]
+          return [r[currentAnalysis.orderCol], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["PI判斷分類"], r["調價處置"]]
             .some((v) => String(v ?? "").toLowerCase().includes(kw));
         });
         els.tableBody.innerHTML = rows.length
@@ -1191,7 +1473,8 @@
               <td class="num">${formatMoney(r["Net value"])}</td>
               <td>${escapeHtml(r[currentAnalysis.delivCol])}</td>
               <td>${escapeHtml(r[currentAnalysis.respCol])}</td>
-              <td><span class="pill pill-unissued">${escapeHtml(r["判斷分類"])}</span></td>
+              <td><span class="pill pill-unissued">${escapeHtml(r["PI判斷分類"])}</span></td>
+              <td><span class="pill ${pricePillClass(r["調價處置"])}">${escapeHtml(r["調價處置"])}</span></td>
             </tr>`).join("")
           : `<tr><td colspan="${cols.length}" style="text-align:center;color:#5b6777;padding:24px;">查無符合條件的資料</td></tr>`;
         return;
@@ -1205,34 +1488,32 @@
 
       const filtered = source.filter((o) => {
         if (!kw) return true;
-        return [o.orderId, o.soldTo, o.poNo, o.detailStatus, o.riskNotes]
+        return [o.orderId, o.soldTo, o.poNo, o.detailStatus, o.orderPriceAction, o.riskNotes]
           .some((v) => String(v ?? "").toLowerCase().includes(kw));
       });
 
       const headers = [
-        currentAnalysis.orderCol, "PI狀態", "判斷分類", "客戶名稱", "PO No.", "訂單建立日", "最新回覆日",
-        "總項數", "缺交期", "停發日起回覆", "缺交期 Item", "停發日起回覆 Item", "訂單總金額", "Fix未鎖定", "風險備註",
+        currentAnalysis.orderCol, "PI狀態", "PI判斷分類", "訂單調價處置", "客戶名稱", "訂單建立日", "最新回覆日",
+        "總項數", "缺交期", "停發日起", "改新價項", "延長效期項", "訂單總金額", "風險備註",
       ];
       els.tableHead.innerHTML = `<tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>`;
       els.tableBody.innerHTML = filtered.length
         ? filtered.map((o) => {
             const pillClass = o.piStatus === "未發PI" ? "pill-unissued" : "pill-issued";
-            const fixBadge = o.unfixedCnt > 0 ? `<span class="pill pill-warn">${o.unfixedCnt}</span>` : "0";
             return `<tr>
               <td><strong>${escapeHtml(o.orderId)}</strong></td>
               <td><span class="pill ${pillClass}">${escapeHtml(o.piStatus)}</span></td>
               <td>${escapeHtml(o.detailStatus)}</td>
+              <td><span class="pill ${pricePillClass(o.orderPriceAction)}">${escapeHtml(o.orderPriceAction)}</span></td>
               <td class="wrap">${escapeHtml(o.soldTo)}</td>
-              <td class="wrap">${escapeHtml(o.poNo)}</td>
               <td>${escapeHtml(o.headerCreate)}</td>
               <td>${escapeHtml(o.maxResp)}</td>
               <td class="num">${o.totalItems}</td>
               <td class="num">${o.withoutDeliv}</td>
               <td class="num">${o.afterStopCnt}</td>
-              <td class="wrap">${escapeHtml(o.missingItems)}</td>
-              <td class="wrap">${escapeHtml(o.afterStopItems)}</td>
+              <td class="num">${o.repriceCnt}</td>
+              <td class="num">${o.extendCnt}</td>
               <td class="num">${formatMoney(o.totalNetValue)} ${escapeHtml(o.curr)}</td>
-              <td class="num">${fixBadge}</td>
               <td class="wrap">${escapeHtml(o.riskNotes)}</td>
             </tr>`;
           }).join("")

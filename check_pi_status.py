@@ -1,11 +1,28 @@
-"""SAP Backlog 人工 PI 狀態判斷工具。
+"""SAP Backlog 人工 PI 狀態與 2027 調價／報價效期判斷工具。
 
-判斷規則：
+一、 人工 PI 判斷規則（訂單層級）：
 - 以訂單編號（預設 `Sales Doc.`）分組，檢查整張訂單底下的每一個 Line item。
 - 全部 Line item 皆有確認交期（預設 `Con Deliv. dat`），且（若啟用停發日規則）所有 Line item 的
   `Response Date` 均早於停止自動發送 PI 起始日（預設 `2026-12-01`，含當日視為已停發）→ 判定為「已發PI」。
 - 任一 Line item 缺少確認交期，或任一 Line item 的 `Response Date >= 停發日` → 判定為「未發PI」。
-- 自動排除 `Sales Doc.` 為空的 SAP 合計列或空白列。
+
+二、 2027 改新價與報價效期延長判斷規則（Line item 層級，並彙總至訂單層級）：
+- 依區域代碼 `DC` 決定規則生效日：MAT（`11`）自 `2026-12-01` 起；MEU（`14`）自 `2026-12-05` 起（12/1–12/4 寬限維持舊價）。
+- 生效日前入單：無論有無報價單，一律維持舊價（免改價）。
+- 生效日起入單且「有有效報價單」（`CRM Quotation` 開頭為 `20` 且長度 14 碼）：
+  * `Quotation Valid to >= 2027-03-01`：維持報價價（免改價）。
+  * `Quotation Valid to <= 2027-02-28` 且交期超期（`Need by date > 2027-06-30` 或 `Con Deliv. dat > 2027-06-30`）：
+    - 若 `Pricing Date >= 2027-02-01`：免改價（已套用新價）。
+    - 否則：需延長報價效期 / 改新價（延長至 >= 2027-03-01 或改新價）。
+  * `Quotation Valid to <= 2027-02-28` 且尚未回單（`Con Deliv. dat` 空白且 `Need by date <= 2027-06-30`）：待回單 / 待查效期。
+  * `Quotation Valid to <= 2027-02-28` 且雙交期皆 `<= 2027-06-30`：維持報價價（免改價）。
+  * 查無 `Quotation Valid to`：交期超期或未回單 → 待回單 / 待查效期；否則維持報價價。
+- 生效日起入單且「無報價單」：
+  * 符合舊價規則（入單日 `< 2027-02-01` 且雙交期皆 `<= 2027-06-30`）：維持現價（免改價）。
+  * 過渡期尚未回單（入單日 `< 2027-02-01`、`Need by date <= 2027-06-30` 且 `Con Deliv. dat` 空白）：待回單 / 待查效期。
+  * 不符合舊價規則（入單日 `>= 2027-02-01` 或任一交期 `> 2027-06-30`）：
+    - 若 `Pricing Date >= 2027-02-01`：免改價（已套用新價）。
+    - 否則（`Pricing Date` 空白或 `< 2027-02-01`）：需改新價。
 """
 
 from __future__ import annotations
@@ -26,7 +43,26 @@ DEFAULT_DELIV_COL = "Con Deliv. dat"
 DEFAULT_RESP_COL = "Response Date"
 DEFAULT_ITEM_COL = "Item"
 DEFAULT_FIX_COL = "Fix"
+DEFAULT_DC_COL = "DC"
+DEFAULT_ORDER_DATE_COL = "Header create date"
+DEFAULT_PRICING_DATE_COL = "Pricing Date"
+DEFAULT_NEED_DATE_COL = "Need by date"
+DEFAULT_QUOTE_NO_COL = "CRM Quotation"
+DEFAULT_QUOTE_VALID_COL = "Quotation Valid to"
+
 DEFAULT_AUTO_PI_STOP_DATE = "2026-12-01"
+DEFAULT_MAT_EFFECTIVE_DATE = "2026-12-01"
+DEFAULT_MEU_EFFECTIVE_DATE = "2026-12-05"
+DEFAULT_NEW_PRICE_DATE = "2027-02-01"
+DEFAULT_CUTOFF_SHIP_DATE = "2027-06-30"
+DEFAULT_QUOTE_SAFE_DATE = "2027-03-01"
+
+# 調價處置類別常數
+ACTION_REPRICE = "需改新價"
+ACTION_EXTEND_OR_REPRICE = "需延長報價效期 / 改新價"
+ACTION_PENDING = "待回單 / 待查效期"
+ACTION_APPLIED_NEW = "免改價（已套用新價）"
+ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）"
 
 # 樣式配色定義
 FILL_HEADER = PatternFill("solid", fgColor="1F4E78")
@@ -34,6 +70,7 @@ FILL_SUBHEADER = PatternFill("solid", fgColor="D9E1F2")
 FILL_UNISSUED = PatternFill("solid", fgColor="FCE4D6")
 FILL_ISSUED = PatternFill("solid", fgColor="E2EFDA")
 FILL_WARN = PatternFill("solid", fgColor="FFF2CC")
+FILL_EXTEND = PatternFill("solid", fgColor="EAD1DC")
 FONT_HEADER = Font(name="Microsoft JhengHei", size=10, bold=True, color="FFFFFF")
 FONT_BODY = Font(name="Microsoft JhengHei", size=10, color="1F1F1F")
 FONT_BOLD = Font(name="Microsoft JhengHei", size=10, bold=True, color="1F1F1F")
@@ -74,8 +111,8 @@ def _detect_data_sheet(excel_source: Path | BinaryIO, sheet_name: str | None) ->
 
 def _normalize_id(series: pd.Series) -> pd.Series:
     """清理訂單編號或項次字串，移除前後空白並將空白字串轉為缺失值。"""
-    cleaned = series.astype("string").str.strip()
-    return cleaned.replace({"": pd.NA, "nan": pd.NA, "None": pd.NA})
+    cleaned = series.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+    return cleaned.replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "<NA>": pd.NA})
 
 
 def _join_unique_str(series: pd.Series) -> str:
@@ -91,12 +128,106 @@ def _join_item_ids(series: pd.Series) -> str:
     return ", ".join(items)
 
 
-def _parse_stop_date(stop_date: str | None) -> pd.Timestamp | None:
-    """解析停止自動發送 PI 起始日期字串（含當日）。"""
-    if not stop_date or not str(stop_date).strip():
+def _parse_optional_date(date_val: str | None) -> pd.Timestamp | None:
+    """解析日期字串（YYYY-MM-DD）為正規化 Timestamp。"""
+    if not date_val or not str(date_val).strip():
         return None
-    ts = pd.to_datetime(str(stop_date).strip(), errors="raise")
-    return ts.normalize()
+    return pd.to_datetime(str(date_val).strip(), errors="raise").normalize()
+
+
+def _map_rbu(dc_val: Any) -> str:
+    """將 SAP DC 代碼對映為區域代稱（11=MAT, 14=MEU, 12=MCN, 13=MUS）。"""
+    if not _is_non_empty(dc_val):
+        return "MAT"
+    code = str(dc_val).strip().removesuffix(".0")
+    return {"11": "MAT", "12": "MCN", "13": "MUS", "14": "MEU"}.get(code, code)
+
+
+def _is_valid_quotation(quote_val: Any) -> bool:
+    """判斷是否為有效 CRM 報價單號（開頭為 20 且長度為 14 碼）。"""
+    if not _is_non_empty(quote_val):
+        return False
+    s = str(quote_val).strip().removesuffix(".0")
+    return len(s) == 14 and s.startswith("20")
+
+
+def _evaluate_line_price_rule(
+    rbu: str,
+    order_dt: pd.Timestamp | Any,
+    pricing_dt: pd.Timestamp | Any,
+    need_dt: pd.Timestamp | Any,
+    confirm_dt: pd.Timestamp | Any,
+    has_quotation: bool,
+    quote_valid_dt: pd.Timestamp | Any,
+    mat_eff_ts: pd.Timestamp,
+    meu_eff_ts: pd.Timestamp,
+    new_price_ts: pd.Timestamp,
+    cutoff_ship_ts: pd.Timestamp,
+    quote_safe_ts: pd.Timestamp,
+) -> tuple[str, str]:
+    """依 2027 價格調整與報價效期規則判定單筆 Line item 的處置與規則說明。
+
+    回傳：(調價處置, 調價規則明細)
+    """
+    eff_ts = meu_eff_ts if rbu == "MEU" else mat_eff_ts
+    new_price_str = new_price_ts.strftime("%Y/%m/%d")
+    cutoff_str = cutoff_ship_ts.strftime("%Y/%m/%d")
+    safe_str = quote_safe_ts.strftime("%Y/%m/%d")
+
+    has_order_dt = pd.notna(order_dt)
+    has_pricing_dt = pd.notna(pricing_dt)
+    has_need_dt = pd.notna(need_dt)
+    has_confirm_dt = pd.notna(confirm_dt)
+    has_quote_valid = pd.notna(quote_valid_dt)
+
+    has_applied_new_price = has_pricing_dt and pricing_dt >= new_price_ts
+    is_ship_overdue = (has_need_dt and need_dt > cutoff_ship_ts) or (
+        has_confirm_dt and confirm_dt > cutoff_ship_ts
+    )
+    is_pending_confirm = (not is_ship_overdue) and (not has_confirm_dt)
+
+    # 0. 生效日前入單（MAT < 2026/12/01；MEU < 2026/12/05）：一律維持舊價
+    if has_order_dt and order_dt < eff_ts:
+        if rbu == "MEU" and order_dt >= mat_eff_ts:
+            return ACTION_KEEP_OLD, "0. MEU 寬限期入單（維持舊價）"
+        return ACTION_KEEP_OLD, "0. 生效日前入單（維持舊價）"
+
+    # B. 生效日起入單且「有有效報價單」
+    if has_quotation:
+        if has_quote_valid and quote_valid_dt >= quote_safe_ts:
+            return ACTION_KEEP_OLD, f"B-1. 有報價單｜效期 >= {safe_str}（維持報價價）"
+        if has_quote_valid and quote_valid_dt < quote_safe_ts:
+            if is_ship_overdue:
+                if has_applied_new_price:
+                    return ACTION_APPLIED_NEW, f"B-2p. 有報價單｜已套用新價（Pricing Date >= {new_price_str}）"
+                return (
+                    ACTION_EXTEND_OR_REPRICE,
+                    f"B-2. 有報價單｜效期 < {safe_str} 且交期 > {cutoff_str}（需延長效期至 >= {safe_str} 或改新價）",
+                )
+            if is_pending_confirm:
+                return ACTION_PENDING, f"B-2w. 有報價單｜效期 < {safe_str} 尚未回單（待確認交期）"
+            return ACTION_KEEP_OLD, f"B-1b. 有報價單｜效期 < {safe_str} 且交期 <= {cutoff_str}（維持報價價）"
+        # 有報價單但查無效期
+        if is_ship_overdue:
+            if has_applied_new_price:
+                return ACTION_APPLIED_NEW, f"B-3p. 有報價單｜已套用新價（Pricing Date >= {new_price_str}）"
+            return ACTION_PENDING, f"B-3. 有報價單｜查無效期且交期 > {cutoff_str}（待確認效期）"
+        if is_pending_confirm:
+            return ACTION_PENDING, "B-3w. 有報價單｜查無效期且尚未回單（待確認交期與效期）"
+        return ACTION_KEEP_OLD, f"B-1c. 有報價單｜交期 <= {cutoff_str}（維持報價價）"
+
+    # A. 生效日起入單且「無報價單」
+    is_new_price_order = has_order_dt and order_dt >= new_price_ts
+    if is_new_price_order or is_ship_overdue:
+        if has_applied_new_price:
+            return ACTION_APPLIED_NEW, f"A-4. 無報價單｜已套用新價（Pricing Date >= {new_price_str}）"
+        if is_new_price_order:
+            return ACTION_REPRICE, f"A-3. 無報價單｜{new_price_str} 起入單且 Pricing Date < {new_price_str}（需改新價）"
+        return ACTION_REPRICE, f"A-2. 無報價單｜過渡期交期 > {cutoff_str} 且 Pricing Date < {new_price_str}（需改新價）"
+
+    if is_pending_confirm:
+        return ACTION_PENDING, "A-2w. 無報價單｜過渡期尚未回單（待確認交期）"
+    return ACTION_KEEP_OLD, f"A-1. 無報價單｜過渡期交期 <= {cutoff_str}（維持現價）"
 
 
 def analyze_backlog(
@@ -108,11 +239,21 @@ def analyze_backlog(
     item_col: str = DEFAULT_ITEM_COL,
     fix_col: str = DEFAULT_FIX_COL,
     auto_pi_stop_date: str | None = DEFAULT_AUTO_PI_STOP_DATE,
+    mat_effective_date: str = DEFAULT_MAT_EFFECTIVE_DATE,
+    meu_effective_date: str = DEFAULT_MEU_EFFECTIVE_DATE,
+    new_price_date: str = DEFAULT_NEW_PRICE_DATE,
+    cutoff_ship_date: str = DEFAULT_CUTOFF_SHIP_DATE,
+    quote_safe_date: str = DEFAULT_QUOTE_SAFE_DATE,
     source_name: str | None = None,
 ) -> dict[str, Any]:
-    """讀取 Backlog Excel 並依訂單層級判斷人工 PI 發送狀態。"""
-    stop_ts = _parse_stop_date(auto_pi_stop_date)
+    """讀取 Backlog Excel 並同時計算人工 PI 狀態與 2027 調價／報價效期判斷。"""
+    stop_ts = _parse_optional_date(auto_pi_stop_date)
     stop_date_label = stop_ts.strftime("%Y-%m-%d") if stop_ts is not None else None
+    mat_eff_ts = _parse_optional_date(mat_effective_date) or pd.Timestamp(DEFAULT_MAT_EFFECTIVE_DATE)
+    meu_eff_ts = _parse_optional_date(meu_effective_date) or pd.Timestamp(DEFAULT_MEU_EFFECTIVE_DATE)
+    new_price_ts = _parse_optional_date(new_price_date) or pd.Timestamp(DEFAULT_NEW_PRICE_DATE)
+    cutoff_ship_ts = _parse_optional_date(cutoff_ship_date) or pd.Timestamp(DEFAULT_CUTOFF_SHIP_DATE)
+    quote_safe_ts = _parse_optional_date(quote_safe_date) or pd.Timestamp(DEFAULT_QUOTE_SAFE_DATE)
 
     target_sheet = _detect_data_sheet(excel_source, sheet_name)
     if hasattr(excel_source, "seek"):
@@ -120,7 +261,13 @@ def analyze_backlog(
     raw_df = pd.read_excel(
         excel_source,
         sheet_name=target_sheet,
-        dtype={order_col: "string", item_col: "string", "PO No.": "string"},
+        dtype={
+            order_col: "string",
+            item_col: "string",
+            "PO No.": "string",
+            DEFAULT_DC_COL: "string",
+            DEFAULT_QUOTE_NO_COL: "string",
+        },
     )
     resolved_name = (
         source_name
@@ -128,7 +275,6 @@ def analyze_backlog(
         else (excel_source.name if isinstance(excel_source, Path) else "uploaded.xlsx")
     )
 
-    # 清理欄位名稱前後空白
     raw_df.columns = [str(c).strip() for c in raw_df.columns]
 
     required_cols = [order_col, deliv_col]
@@ -143,27 +289,25 @@ def analyze_backlog(
     raw_df[order_col] = _normalize_id(raw_df[order_col])
     if item_col in raw_df.columns:
         raw_df[item_col] = _normalize_id(raw_df[item_col])
+    if DEFAULT_QUOTE_NO_COL in raw_df.columns:
+        raw_df[DEFAULT_QUOTE_NO_COL] = _normalize_id(raw_df[DEFAULT_QUOTE_NO_COL])
 
     # 排除 SAP 合計列或空白訂單列
     excluded_mask = raw_df[order_col].isna()
     excluded_count = int(excluded_mask.sum())
     df = raw_df.loc[~excluded_mask].copy()
 
-    # 判斷每筆 Line item 是否有有效交期
+    # --- 1. 人工 PI 基礎欄位 ---
     df["_has_deliv"] = df[deliv_col].apply(_is_non_empty)
-
-    # 判斷每筆 Line item 的 Response Date 是否落於停發日（含當日）之後
-    if resp_col in df.columns:
-        df["_resp_dt"] = pd.to_datetime(df[resp_col], errors="coerce").dt.normalize()
-    else:
-        df["_resp_dt"] = pd.NaT
-
-    if stop_ts is not None:
-        df["_after_stop"] = df["_resp_dt"].notna() & (df["_resp_dt"] >= stop_ts)
-    else:
-        df["_after_stop"] = False
-
-    # 檢查 Fix 未鎖定狀態（有交期但 Fix 空白）
+    df["_confirm_dt"] = pd.to_datetime(df[deliv_col], errors="coerce").dt.normalize()
+    df["_resp_dt"] = (
+        pd.to_datetime(df[resp_col], errors="coerce").dt.normalize()
+        if resp_col in df.columns
+        else pd.NaT
+    )
+    df["_after_stop"] = (
+        df["_resp_dt"].notna() & (df["_resp_dt"] >= stop_ts) if stop_ts is not None else False
+    )
     if fix_col in df.columns:
         df["_has_fix"] = df[fix_col].apply(
             lambda v: _is_non_empty(v) and str(v).strip().upper() == "X"
@@ -173,7 +317,61 @@ def analyze_backlog(
         df["_has_fix"] = False
         df["_unfixed_with_deliv"] = False
 
-    # 逐訂單彙總
+    # --- 2. 2027 改價與報價效期欄位（Line item 層級）---
+    df["_rbu"] = (
+        df[DEFAULT_DC_COL].apply(_map_rbu) if DEFAULT_DC_COL in df.columns else "MAT"
+    )
+    df["_order_dt"] = (
+        pd.to_datetime(df[DEFAULT_ORDER_DATE_COL], errors="coerce").dt.normalize()
+        if DEFAULT_ORDER_DATE_COL in df.columns
+        else pd.NaT
+    )
+    df["_pricing_dt"] = (
+        pd.to_datetime(df[DEFAULT_PRICING_DATE_COL], errors="coerce").dt.normalize()
+        if DEFAULT_PRICING_DATE_COL in df.columns
+        else pd.NaT
+    )
+    df["_need_dt"] = (
+        pd.to_datetime(df[DEFAULT_NEED_DATE_COL], errors="coerce").dt.normalize()
+        if DEFAULT_NEED_DATE_COL in df.columns
+        else pd.NaT
+    )
+    df["_has_quote"] = (
+        df[DEFAULT_QUOTE_NO_COL].apply(_is_valid_quotation)
+        if DEFAULT_QUOTE_NO_COL in df.columns
+        else False
+    )
+    df["_quote_valid_dt"] = (
+        pd.to_datetime(df[DEFAULT_QUOTE_VALID_COL], errors="coerce").dt.normalize()
+        if DEFAULT_QUOTE_VALID_COL in df.columns
+        else pd.NaT
+    )
+
+    price_results = [
+        _evaluate_line_price_rule(
+            rbu=rbu,
+            order_dt=order_dt,
+            pricing_dt=pricing_dt,
+            need_dt=need_dt,
+            confirm_dt=confirm_dt,
+            has_quotation=bool(has_quote),
+            quote_valid_dt=quote_valid_dt,
+            mat_eff_ts=mat_eff_ts,
+            meu_eff_ts=meu_eff_ts,
+            new_price_ts=new_price_ts,
+            cutoff_ship_ts=cutoff_ship_ts,
+            quote_safe_ts=quote_safe_ts,
+        )
+        for rbu, order_dt, pricing_dt, need_dt, confirm_dt, has_quote, quote_valid_dt in df[
+            ["_rbu", "_order_dt", "_pricing_dt", "_need_dt", "_confirm_dt", "_has_quote", "_quote_valid_dt"]
+        ].itertuples(index=False, name=None)
+    ]
+    df["調價處置"] = [r[0] for r in price_results]
+    df["調價規則明細"] = [r[1] for r in price_results]
+    df["是否專案報價"] = df["_has_quote"].map({True: "有報價單", False: "無報價單"})
+    df["區域(RBU)"] = df["_rbu"]
+
+    # --- 3. 逐訂單彙總 ---
     order_records: list[dict[str, Any]] = []
     for order_id, grp in df.groupby(order_col, sort=False):
         total_items = int(len(grp))
@@ -184,7 +382,7 @@ def analyze_backlog(
         max_resp_dt = grp["_resp_dt"].max()
         min_resp_dt = grp["_resp_dt"].min()
 
-        # 判定整張訂單 PI 狀態與細分原因
+        # 訂單 PI 狀態
         if without_deliv > 0:
             pi_status = "未發PI"
             detail_status = "全部無交期" if with_deliv == 0 else "部分有交期"
@@ -195,7 +393,26 @@ def analyze_backlog(
             pi_status = "已發PI"
             detail_status = "全部有交期"
 
-        # 偵測實務邊界風險備註
+        # 訂單 2027 調價處置彙總
+        reprice_cnt = int((grp["調價處置"] == ACTION_REPRICE).sum())
+        extend_cnt = int((grp["調價處置"] == ACTION_EXTEND_OR_REPRICE).sum())
+        pending_price_cnt = int((grp["調價處置"] == ACTION_PENDING).sum())
+        applied_new_cnt = int((grp["調價處置"] == ACTION_APPLIED_NEW).sum())
+
+        if reprice_cnt > 0 and extend_cnt > 0:
+            order_price_action = "需改新價 + 需延長效期"
+        elif reprice_cnt > 0:
+            order_price_action = ACTION_REPRICE
+        elif extend_cnt > 0:
+            order_price_action = ACTION_EXTEND_OR_REPRICE
+        elif pending_price_cnt > 0:
+            order_price_action = ACTION_PENDING
+        elif applied_new_cnt > 0:
+            order_price_action = ACTION_APPLIED_NEW
+        else:
+            order_price_action = ACTION_KEEP_OLD
+
+        # 風險備註
         risk_notes: list[str] = []
         if detail_status == "部分有交期":
             if "Header create date" in grp.columns and "Item create date" in grp.columns:
@@ -213,6 +430,8 @@ def analyze_backlog(
                 )
         if unfixed_cnt > 0:
             risk_notes.append(f"有 {unfixed_cnt} 項已押交期但 Fix 未鎖定")
+        if reprice_cnt > 0 or extend_cnt > 0:
+            risk_notes.append(f"含改價/延長效期項目（改新價 {reprice_cnt}、延長效期 {extend_cnt}）")
 
         missing_items_str = (
             _join_item_ids(grp.loc[~grp["_has_deliv"], item_col]) if item_col in grp.columns else ""
@@ -220,25 +439,37 @@ def analyze_backlog(
         after_stop_items_str = (
             _join_item_ids(grp.loc[grp["_after_stop"], item_col]) if item_col in grp.columns else ""
         )
+        price_action_items_str = (
+            _join_item_ids(
+                grp.loc[grp["調價處置"].isin([ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE]), item_col]
+            )
+            if item_col in grp.columns
+            else ""
+        )
 
         record: dict[str, Any] = {
             order_col: order_id,
+            "區域(RBU)": grp["_rbu"].iloc[0],
             "整張訂單PI狀態": pi_status,
-            "判斷分類": detail_status,
+            "PI判斷分類": detail_status,
+            "訂單調價處置": order_price_action,
             "客戶名稱": grp["Sold-to Name(F)"].dropna().iloc[0]
             if "Sold-to Name(F)" in grp.columns and grp["Sold-to Name(F)"].notna().any()
             else "",
             "PO No.": _join_unique_str(grp["PO No."]) if "PO No." in grp.columns else "",
-            "訂單建立日": grp["Header create date"].dropna().iloc[0]
-            if "Header create date" in grp.columns and grp["Header create date"].notna().any()
-            else pd.NaT,
+            "訂單建立日": grp["_order_dt"].dropna().iloc[0] if grp["_order_dt"].notna().any() else pd.NaT,
             "最新回覆日": max_resp_dt,
             "訂單總項數": total_items,
             "有交期項數": with_deliv,
             "缺交期項數": without_deliv,
             "停發日起回覆項數": after_stop_cnt,
+            "需改新價項數": reprice_cnt,
+            "需延長效期項數": extend_cnt,
+            "待回單/查效期項數": pending_price_cnt,
+            "已套用新價項數": applied_new_cnt,
             "缺交期Item編號": missing_items_str,
             "停發日起回覆Item編號": after_stop_items_str,
+            "需改價/延長效期Item": price_action_items_str,
             "訂單總金額": float(pd.to_numeric(grp["Net value"], errors="coerce").sum())
             if "Net value" in grp.columns
             else 0.0,
@@ -252,14 +483,13 @@ def analyze_backlog(
 
     order_summary = pd.DataFrame(order_records)
 
-    # 排序：未發PI（全部無交期 -> 部分有交期 -> 停發日起回覆）優先，其次已發PI
     sort_rank = {
         "全部無交期": 0,
         "部分有交期": 1,
         "停發日起回覆(全有交期)": 2,
         "全部有交期": 3,
     }
-    order_summary["_sort_rank"] = order_summary["判斷分類"].map(sort_rank)
+    order_summary["_sort_rank"] = order_summary["PI判斷分類"].map(sort_rank)
     order_summary = (
         order_summary.sort_values(["_sort_rank", order_col], ascending=[True, True])
         .drop(columns=["_sort_rank"])
@@ -273,7 +503,8 @@ def analyze_backlog(
     merge_cols = [
         order_col,
         "整張訂單PI狀態",
-        "判斷分類",
+        "PI判斷分類",
+        "訂單調價處置",
         "訂單總項數",
         "缺交期項數",
         "停發日起回覆項數",
@@ -288,26 +519,92 @@ def analyze_backlog(
         else ("有交期但未鎖定" if r["_has_deliv"] else "無交期"),
         axis=1,
     )
-    detail_df = detail_df.drop(columns=["_has_deliv", "_resp_dt", "_after_stop", "_has_fix", "_unfixed_with_deliv"])
+    helper_cols = [
+        "_has_deliv", "_confirm_dt", "_resp_dt", "_after_stop", "_has_fix",
+        "_unfixed_with_deliv", "_rbu", "_order_dt", "_pricing_dt", "_need_dt",
+        "_has_quote", "_quote_valid_dt",
+    ]
+    detail_df = detail_df.drop(columns=helper_cols)
+
+    # 需改新價 / 延長效期 / 待回單查效期明細清單（專表）
+    action_rank = {
+        ACTION_REPRICE: 0,
+        ACTION_EXTEND_OR_REPRICE: 1,
+        ACTION_PENDING: 2,
+        ACTION_APPLIED_NEW: 3,
+        ACTION_KEEP_OLD: 4,
+    }
+    price_action_cols = [
+        c
+        for c in [
+            "調價處置",
+            "調價規則明細",
+            "整張訂單PI狀態",
+            "區域(RBU)",
+            order_col,
+            item_col,
+            "Sold-to Name(F)",
+            "PO No.",
+            "Model",
+            "Order Quantity",
+            "Net value",
+            "Curr.",
+            "是否專案報價",
+            DEFAULT_QUOTE_NO_COL,
+            DEFAULT_QUOTE_VALID_COL,
+            DEFAULT_ORDER_DATE_COL,
+            DEFAULT_PRICING_DATE_COL,
+            DEFAULT_NEED_DATE_COL,
+            deliv_col,
+            resp_col,
+        ]
+        if c in detail_df.columns
+    ]
+    price_action_df = detail_df.loc[
+        detail_df["調價處置"].isin([ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE, ACTION_PENDING])
+    ][price_action_cols].copy()
+    price_action_df["_arank"] = price_action_df["調價處置"].map(action_rank)
+    price_action_df = (
+        price_action_df.sort_values(["_arank", order_col], ascending=[True, True])
+        .drop(columns=["_arank"])
+        .reset_index(drop=True)
+    )
 
     stats = {
         "source_file": resolved_name,
         "sheet_name": target_sheet,
         "auto_pi_stop_date": stop_date_label,
+        "mat_effective_date": mat_eff_ts.strftime("%Y-%m-%d"),
+        "meu_effective_date": meu_eff_ts.strftime("%Y-%m-%d"),
+        "new_price_date": new_price_ts.strftime("%Y-%m-%d"),
+        "cutoff_ship_date": cutoff_ship_ts.strftime("%Y-%m-%d"),
+        "quote_safe_date": quote_safe_ts.strftime("%Y-%m-%d"),
         "excluded_rows": excluded_count,
         "valid_line_items": int(len(detail_df)),
         "total_orders": int(len(order_summary)),
         "issued_orders": int((order_summary["整張訂單PI狀態"] == "已發PI").sum()),
         "unissued_orders": int((order_summary["整張訂單PI狀態"] == "未發PI").sum()),
-        "all_missing_orders": int((order_summary["判斷分類"] == "全部無交期").sum()),
-        "partial_missing_orders": int((order_summary["判斷分類"] == "部分有交期").sum()),
-        "after_stop_date_orders": int((order_summary["判斷分類"] == "停發日起回覆(全有交期)").sum()),
+        "all_missing_orders": int((order_summary["PI判斷分類"] == "全部無交期").sum()),
+        "partial_missing_orders": int((order_summary["PI判斷分類"] == "部分有交期").sum()),
+        "after_stop_date_orders": int((order_summary["PI判斷分類"] == "停發日起回覆(全有交期)").sum()),
         "issued_line_items": int((detail_df["整張訂單PI狀態"] == "已發PI").sum()),
         "unissued_line_items": int((detail_df["整張訂單PI狀態"] == "未發PI").sum()),
         "missing_deliv_line_items": int((detail_df["本項有無交期"] == "無交期").sum()),
         "after_stop_line_items": int((detail_df["本項是否停發日起回覆"] == "是").sum()),
         "unfixed_orders": int(len(unfixed_orders)),
         "unfixed_line_items": int((detail_df["Fix鎖定狀態"] == "有交期但未鎖定").sum()),
+        # 2027 調價與效期統計（Line item & 訂單層級）
+        "reprice_items": int((detail_df["調價處置"] == ACTION_REPRICE).sum()),
+        "extend_quote_items": int((detail_df["調價處置"] == ACTION_EXTEND_OR_REPRICE).sum()),
+        "pending_price_items": int((detail_df["調價處置"] == ACTION_PENDING).sum()),
+        "applied_new_price_items": int((detail_df["調價處置"] == ACTION_APPLIED_NEW).sum()),
+        "keep_old_price_items": int((detail_df["調價處置"] == ACTION_KEEP_OLD).sum()),
+        "reprice_orders": int((order_summary["需改新價項數"] > 0).sum()),
+        "extend_quote_orders": int((order_summary["需延長效期項數"] > 0).sum()),
+        "action_needed_orders": int(
+            ((order_summary["需改新價項數"] > 0) | (order_summary["需延長效期項數"] > 0)).sum()
+        ),
+        "pending_price_orders": int((order_summary["待回單/查效期項數"] > 0).sum()),
     }
 
     return {
@@ -315,6 +612,7 @@ def analyze_backlog(
         "order_summary": order_summary,
         "unissued_orders": unissued_orders,
         "unfixed_orders": unfixed_orders,
+        "price_action_df": price_action_df,
         "detail_df": detail_df,
     }
 
@@ -322,7 +620,7 @@ def analyze_backlog(
 def _write_df_to_sheet(
     ws: openpyxl.worksheet.worksheet.Worksheet,
     df: pd.DataFrame,
-    highlight_status_col: str | None = None,
+    highlight_cols: list[str] | None = None,
 ) -> None:
     """將 DataFrame 寫入工作表並套用表頭樣式、自動篩選、日期與數字格式。"""
     headers = list(df.columns)
@@ -335,7 +633,9 @@ def _write_df_to_sheet(
         cell.border = BORDER_CELL
     ws.row_dimensions[1].height = 24
 
-    status_col_idx = headers.index(highlight_status_col) + 1 if highlight_status_col in headers else None
+    hl_indices = {
+        headers.index(col) + 1 for col in (highlight_cols or []) if col in headers
+    }
 
     for row_idx, row_vals in enumerate(df.itertuples(index=False, name=None), start=2):
         for col_idx, val in enumerate(row_vals, start=1):
@@ -363,12 +663,20 @@ def _write_df_to_sheet(
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
 
-            if status_col_idx and col_idx == status_col_idx:
-                if cell_val == "未發PI":
+            if col_idx in hl_indices and isinstance(cell_val, str):
+                if cell_val in ("未發PI", ACTION_REPRICE, "需改新價 + 需延長效期"):
                     cell.fill = FILL_UNISSUED
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="9C0006")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif cell_val == "已發PI":
+                elif cell_val == ACTION_EXTEND_OR_REPRICE:
+                    cell.fill = FILL_EXTEND
+                    cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="741B47")
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif cell_val == ACTION_PENDING:
+                    cell.fill = FILL_WARN
+                    cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="7F6000")
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif cell_val in ("已發PI", ACTION_APPLIED_NEW, ACTION_KEEP_OLD):
                     cell.fill = FILL_ISSUED
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="274E13")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -395,27 +703,37 @@ def _build_summary_sheet(
     unfixed_orders: pd.DataFrame,
 ) -> None:
     """建立「統計摘要」工作表。"""
-    ws["A1"] = "人工 PI 狀態判斷摘要報告"
+    ws["A1"] = "人工 PI 與 2027 調價／報價效期判斷摘要報告"
     ws["A1"].font = FONT_TITLE
     ws.merge_cells("A1:D1")
 
-    stop_desc = (
-        f"且所有 Line item 之 Response Date < {stats['auto_pi_stop_date']}（{stats['auto_pi_stop_date']} 起停止自動發PI）"
-        if stats["auto_pi_stop_date"]
-        else "（未啟用 Response Date 停發日規則）"
-    )
     meta_rows = [
         ("來源檔案", stats["source_file"], "讀取工作表", stats["sheet_name"]),
-        ("判斷邏輯", f"整張訂單所有 Line item 皆有 Con Deliv. dat {stop_desc} → 已發PI；否則 → 未發PI", "", ""),
-        ("停止自動發PI起日", stats["auto_pi_stop_date"] or "未啟用", "排除非訂單列數", stats["excluded_rows"]),
+        (
+            "停止自動發PI起日",
+            stats["auto_pi_stop_date"] or "未啟用",
+            "排除非訂單列數",
+            stats["excluded_rows"],
+        ),
+        (
+            "2027 新價生效日",
+            stats["new_price_date"],
+            "舊價交期截止日",
+            stats["cutoff_ship_date"],
+        ),
+        (
+            "報價安全效期日",
+            f">= {stats['quote_safe_date']}",
+            "區域生效日",
+            f"MAT {stats['mat_effective_date']} / MEU {stats['meu_effective_date']}",
+        ),
     ]
     for idx, row in enumerate(meta_rows, start=3):
         for c_idx, val in enumerate(row, start=1):
             cell = ws.cell(row=idx, column=c_idx, value=val)
             cell.font = FONT_BOLD if c_idx in (1, 3) else FONT_BODY
-    ws.merge_cells("B4:D4")
 
-    start_row = 7
+    start_row = 8
     kpi_headers = ["指標分類", "項目", "數量", "說明"]
     for c_idx, h in enumerate(kpi_headers, start=1):
         cell = ws.cell(row=start_row, column=c_idx, value=h)
@@ -425,24 +743,46 @@ def _build_summary_sheet(
         cell.border = BORDER_CELL
 
     kpi_data = [
-        ("訂單層級", "有效訂單總數", stats["total_orders"], "獨立 Sales Doc. 總張數"),
-        ("訂單層級", "已發PI 訂單數", stats["issued_orders"], "全部有交期且回覆日早於停發日"),
-        ("訂單層級", "未發PI 訂單數（合計）", stats["unissued_orders"], "缺交期或停發日(含)起回覆，詳見「未發PI清單」"),
+        ("人工PI｜訂單", "有效訂單總數", stats["total_orders"], f"共 {stats['valid_line_items']} 筆 Line item"),
+        ("人工PI｜訂單", "已發PI 訂單數", stats["issued_orders"], "全部有交期且回覆日早於停發日"),
+        ("人工PI｜訂單", "未發PI 訂單數（合計）", stats["unissued_orders"], "缺交期或停發日(含)起回覆，詳見「未發PI清單」"),
         ("未發PI細分", "  └ 全部無交期", stats["all_missing_orders"], "整張訂單皆尚未回覆交期"),
         ("未發PI細分", "  └ 部分有交期", stats["partial_missing_orders"], "部分 Line item 已押交期、部分缺交期"),
         (
             "未發PI細分",
             "  └ 停發日起回覆(全有交期)",
             stats["after_stop_date_orders"],
-            f"全部有交期但含 Response Date >= {stats['auto_pi_stop_date']}" if stats["auto_pi_stop_date"] else "未啟用停發日規則",
+            f"全部有交期但含 Response Date >= {stats['auto_pi_stop_date']}" if stats["auto_pi_stop_date"] else "未啟用",
         ),
-        ("明細層級", "有效 Line item 總筆數", stats["valid_line_items"], "已排除合計列"),
-        ("明細層級", "已發PI 訂單明細筆數", stats["issued_line_items"], "所屬訂單判定為已發PI"),
         (
-            "明細層級",
-            "未發PI 訂單明細筆數",
-            stats["unissued_line_items"],
-            f"缺交期 {stats['missing_deliv_line_items']} 筆；停發日起回覆 {stats['after_stop_line_items']} 筆",
+            "2027調價｜明細",
+            "需改新價（無報價單）",
+            stats["reprice_items"],
+            f"涉及 {stats['reprice_orders']} 張訂單｜不符合舊價規則且 Pricing Date < {stats['new_price_date']}",
+        ),
+        (
+            "2027調價｜明細",
+            "需延長報價效期 / 改新價（有報價單）",
+            stats["extend_quote_items"],
+            f"涉及 {stats['extend_quote_orders']} 張訂單｜效期 < {stats['quote_safe_date']} 且交期 > {stats['cutoff_ship_date']}",
+        ),
+        (
+            "2027調價｜明細",
+            "待回單 / 待查效期",
+            stats["pending_price_items"],
+            f"涉及 {stats['pending_price_orders']} 張訂單｜過渡期尚未回單或查無報價效期",
+        ),
+        (
+            "2027調價｜明細",
+            "免改價（已套用 2027 新價）",
+            stats["applied_new_price_items"],
+            f"Pricing Date >= {stats['new_price_date']}（已改新價免重改）",
+        ),
+        (
+            "2027調價｜明細",
+            "免改價（維持舊價 / 報價價）",
+            stats["keep_old_price_items"],
+            "符合舊價規則或報價單效期 >= 安全效期日",
         ),
         ("風險複核", "Fix 未鎖定訂單數", stats["unfixed_orders"], f"共 {stats['unfixed_line_items']} 筆有交期但 Fix 空白"),
     ]
@@ -450,70 +790,81 @@ def _build_summary_sheet(
         r = start_row + offset
         for c_idx, val in enumerate(row_data, start=1):
             cell = ws.cell(row=r, column=c_idx, value=val)
-            cell.font = FONT_BOLD if "未發PI 訂單數" in row_data[1] or "已發PI 訂單數" in row_data[1] else FONT_BODY
+            cell.font = (
+                FONT_BOLD
+                if row_data[1]
+                in (
+                    "未發PI 訂單數（合計）",
+                    "已發PI 訂單數",
+                    "需改新價（無報價單）",
+                    "需延長報價效期 / 改新價（有報價單）",
+                )
+                else FONT_BODY
+            )
             cell.border = BORDER_CELL
             if c_idx == 3:
                 cell.number_format = "#,##0"
                 cell.alignment = Alignment(horizontal="right", vertical="center")
-            if row_data[1] == "未發PI 訂單數（合計）":
+            if row_data[1] in ("未發PI 訂單數（合計）", "需改新價（無報價單）"):
                 cell.fill = FILL_UNISSUED
+            elif row_data[1] == "需延長報價效期 / 改新價（有報價單）":
+                cell.fill = FILL_EXTEND
             elif row_data[1] == "已發PI 訂單數":
                 cell.fill = FILL_ISSUED
-            elif row_data[1] == "Fix 未鎖定訂單數" and stats["unfixed_orders"] > 0:
+            elif row_data[1] in ("待回單 / 待查效期", "Fix 未鎖定訂單數") and row_data[2] > 0:
                 cell.fill = FILL_WARN
 
-    if not unfixed_orders.empty:
-        note_row = start_row + len(kpi_data) + 3
-        ws.cell(row=note_row, column=1, value="複核提醒：有交期但 Fix 尚未勾選 X 的訂單").font = FONT_BOLD
-        ws.merge_cells(start_row=note_row, start_column=1, end_row=note_row, end_column=4)
-
-        sub_headers = ["Sales Doc.", "整張訂單PI狀態", "Fix未鎖定項數", "備註"]
-        for c_idx, h in enumerate(sub_headers, start=1):
-            cell = ws.cell(row=note_row + 1, column=c_idx, value=h)
-            cell.fill = FILL_SUBHEADER
-            cell.font = FONT_BOLD
-            cell.border = BORDER_CELL
-
-        for idx, rec in enumerate(unfixed_orders.itertuples(index=False), start=note_row + 2):
-            vals = [rec[0], rec[1], rec[15], rec[16]]
-            for c_idx, v in enumerate(vals, start=1):
-                cell = ws.cell(row=idx, column=c_idx, value=v)
-                cell.font = FONT_BODY
-                cell.fill = FILL_WARN
-                cell.border = BORDER_CELL
-
-    ws.column_dimensions["A"].width = 18
-    ws.column_dimensions["B"].width = 30
+    ws.column_dimensions["A"].width = 20
+    ws.column_dimensions["B"].width = 36
     ws.column_dimensions["C"].width = 16
-    ws.column_dimensions["D"].width = 56
+    ws.column_dimensions["D"].width = 62
 
 
 def build_report_workbook(result: dict[str, Any]) -> openpyxl.Workbook:
-    """建立四工作表 Excel 報表物件。"""
+    """建立五工作表 Excel 報表物件。"""
     wb = openpyxl.Workbook()
     ws_summary = wb.active
     ws_summary.title = "統計摘要"
     _build_summary_sheet(ws_summary, result["stats"], result["unfixed_orders"])
 
     ws_unissued = wb.create_sheet("未發PI清單")
-    _write_df_to_sheet(ws_unissued, result["unissued_orders"], highlight_status_col="整張訂單PI狀態")
+    _write_df_to_sheet(
+        ws_unissued,
+        result["unissued_orders"],
+        highlight_cols=["整張訂單PI狀態", "訂單調價處置"],
+    )
+
+    ws_price = wb.create_sheet("需改新價與效期延長清單")
+    _write_df_to_sheet(
+        ws_price,
+        result["price_action_df"],
+        highlight_cols=["調價處置", "整張訂單PI狀態"],
+    )
 
     ws_orders = wb.create_sheet("全部訂單彙總")
-    _write_df_to_sheet(ws_orders, result["order_summary"], highlight_status_col="整張訂單PI狀態")
+    _write_df_to_sheet(
+        ws_orders,
+        result["order_summary"],
+        highlight_cols=["整張訂單PI狀態", "訂單調價處置"],
+    )
 
-    ws_detail = wb.create_sheet("原始明細_含PI狀態")
-    _write_df_to_sheet(ws_detail, result["detail_df"], highlight_status_col="整張訂單PI狀態")
+    ws_detail = wb.create_sheet("原始明細_含PI與調價狀態")
+    _write_df_to_sheet(
+        ws_detail,
+        result["detail_df"],
+        highlight_cols=["整張訂單PI狀態", "訂單調價處置", "調價處置"],
+    )
     return wb
 
 
 def export_report(result: dict[str, Any], output_path: Path) -> None:
-    """輸出四工作表 Excel 報表至指定路徑。"""
+    """輸出五工作表 Excel 報表至指定路徑。"""
     wb = build_report_workbook(result)
     wb.save(output_path)
 
 
 def export_report_bytes(result: dict[str, Any]) -> bytes:
-    """輸出四工作表 Excel 報表並回傳位元組內容（供 Streamlit 下載使用）。"""
+    """輸出五工作表 Excel 報表並回傳位元組內容（供 Streamlit 下載使用）。"""
     wb = build_report_workbook(result)
     buf = BytesIO()
     wb.save(buf)
@@ -533,7 +884,7 @@ def find_default_input(base_dir: Path) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="依據 SAP Backlog 報表判斷整張訂單是否已發人工 PI")
+    parser = argparse.ArgumentParser(description="依據 SAP Backlog 報表判斷人工 PI 狀態與 2027 調價／效期延長需求")
     parser.add_argument("input_file", nargs="?", help="Backlog Excel 檔案路徑（省略時自動讀取目前資料夾最新檔案）")
     parser.add_argument("-o", "--output", help="輸出 Excel 檔案路徑（預設為 <原檔名>_PI判斷結果.xlsx）")
     parser.add_argument("--sheet", help="指定工作表名稱（預設自動偵測第一個含資料工作表）")
@@ -545,6 +896,9 @@ def main() -> None:
         default=DEFAULT_AUTO_PI_STOP_DATE,
         help=f"停止自動發送 PI 起始日（含當日，YYYY-MM-DD；傳入空字串停用，預設：{DEFAULT_AUTO_PI_STOP_DATE}）",
     )
+    parser.add_argument("--new-price-date", default=DEFAULT_NEW_PRICE_DATE, help=f"新價格生效日（預設：{DEFAULT_NEW_PRICE_DATE}）")
+    parser.add_argument("--cutoff-ship-date", default=DEFAULT_CUTOFF_SHIP_DATE, help=f"舊價交期截止日（預設：{DEFAULT_CUTOFF_SHIP_DATE}）")
+    parser.add_argument("--quote-safe-date", default=DEFAULT_QUOTE_SAFE_DATE, help=f"報價安全效期日（預設：{DEFAULT_QUOTE_SAFE_DATE}）")
     args = parser.parse_args()
 
     input_path = Path(args.input_file) if args.input_file else find_default_input(Path.cwd())
@@ -564,6 +918,9 @@ def main() -> None:
         deliv_col=args.deliv_col,
         resp_col=args.resp_col,
         auto_pi_stop_date=args.stop_date or None,
+        new_price_date=args.new_price_date,
+        cutoff_ship_date=args.cutoff_ship_date,
+        quote_safe_date=args.quote_safe_date,
     )
     export_report(result, output_path)
 
@@ -571,13 +928,13 @@ def main() -> None:
     print(f"來源檔案：{s['source_file']}（工作表：{s['sheet_name']}）")
     print(f"停止自動發PI起日：{s['auto_pi_stop_date'] or '未啟用'} ｜ 排除非訂單列：{s['excluded_rows']} 筆")
     print(f"有效訂單總數：{s['total_orders']} 張（{s['valid_line_items']} 筆 Line item）")
-    print(f"  - 已發PI：{s['issued_orders']} 張（{s['issued_line_items']} 筆明細）")
+    print(f"  [人工PI] 已發PI：{s['issued_orders']} 張 ｜ 未發PI：{s['unissued_orders']} 張（全無 {s['all_missing_orders']} / 部分 {s['partial_missing_orders']} / 停發日起 {s['after_stop_date_orders']}）")
     print(
-        f"  - 未發PI：{s['unissued_orders']} 張（{s['unissued_line_items']} 筆明細；"
-        f"全部無交期 {s['all_missing_orders']} 張、部分有交期 {s['partial_missing_orders']} 張、"
-        f"停發日起回覆 {s['after_stop_date_orders']} 張）"
+        f"  [2027調價] 需改新價：{s['reprice_items']} 筆（{s['reprice_orders']} 張單） ｜ "
+        f"需延長效期/改新價：{s['extend_quote_items']} 筆（{s['extend_quote_orders']} 張單） ｜ "
+        f"待回單/查效期：{s['pending_price_items']} 筆（{s['pending_price_orders']} 張單） ｜ "
+        f"已套用新價免改：{s['applied_new_price_items']} 筆"
     )
-    print(f"  - 複核提醒（有交期但 Fix 未鎖定）：{s['unfixed_orders']} 張（{s['unfixed_line_items']} 筆明細）")
     print(f"結果已輸出：{output_path}")
 
 

@@ -1,16 +1,27 @@
-# 人工 PI 狀態判斷工具（PI Status Checker）
+# 人工 PI 與 2027 調價／報價效期判斷工具（PI Status Checker）
 
-依據 SAP Backlog Excel 報表自動判斷整張訂單是否已發送人工 PI 的工具，提供 Streamlit 網頁版、本機離線 HTML 版與 Python 命令列版。
+依據 SAP Backlog Excel 報表同時自動判斷「整張訂單是否已發送人工 PI」與「2027 價格調漲需改新價／報價效期延長」的工具，提供 Streamlit 網頁版、本機離線 HTML 版與 Python 命令列版。
 
-## 判斷邏輯
+## 一、 人工 PI 判斷邏輯（訂單層級）
 
-1. 以訂單編號（預設 `Sales Doc.`）為單位分組，檢查整張訂單下的所有 Line item。
+1. 以訂單編號（預設 `Sales Doc.`）分組，檢查整張訂單下的所有 Line item。
 2. 全部 Line item 皆有確認交期（預設 `Con Deliv. dat`），且所有項次之 `Response Date` 均早於停止自動發送 PI 起始日（預設 `2026-12-01`，含當日視為已停發）：判定為「已發PI」。
-3. 任一 Line item 缺少確認交期，或任一 Line item 的 `Response Date >= 2026-12-01`（含當日）：判定為「未發PI」，並細分為三類：
-   * `全部無交期`
-   * `部分有交期`
-   * `停發日起回覆(全有交期)`
-4. 自動排除 `Sales Doc.` 空白之合計列，並額外標記「有交期但 Fix 未鎖定」與「事後新增/拆單或跨日回覆」作為複核提醒。
+3. 任一 Line item 缺少確認交期，或任一 Line item 的 `Response Date >= 2026-12-01`（含當日）：判定為「未發PI」（細分為 `全部無交期`、`部分有交期`、`停發日起回覆(全有交期)`）。
+
+## 二、 2027 改新價與報價效期延長邏輯（Line item 層級）
+
+1. **區域規則生效日**：MAT（`DC = 11`）自 `2026-12-01` 起；MEU（`DC = 14`）自 `2026-12-05` 起（12/1–12/4 寬限入單維持舊價）。生效日前入單無論有無報價單一律維持舊價。
+2. **有有效報價單**（`CRM Quotation` 開頭為 `20` 且長度 14 碼）：
+   * 報價效期 `Quotation Valid to >= 2027-03-01`：不論交期一律維持報價價（免改價）。
+   * 報價效期 `<= 2027-02-28` 且交期超期（`Need by date > 2027-06-30` 或 `Con Deliv. dat > 2027-06-30`）：
+     - 若 `Pricing Date >= 2027-02-01`：免改價（已套用新價）。
+     - 否則：判定為「需延長報價效期 / 改新價」（須延長報價效期至 `>= 2027-03-01` 或改新價）。
+   * 報價效期 `<= 2027-02-28` 且尚未回單：判定為「待回單 / 待查效期」；雙交期皆 `<= 2027-06-30` 則維持報價價。
+3. **無報價單**：
+   * 過渡期入單（生效日 ～ `2027-01-31`）且雙交期皆 `<= 2027-06-30`：維持現價（免改價）；若尚未回單則為「待回單 / 待查效期」。
+   * 不符合舊價規則（`2027-02-01` 起入單，或任一交期 `> 2027-06-30`）：
+     - 若 `Pricing Date >= 2027-02-01`：免改價（已套用新價）。
+     - 否則（`Pricing Date < 2027-02-01` 或空白）：判定為「需改新價」。
 
 ## 本機開發與執行（使用 `uv`）
 
@@ -21,15 +32,9 @@ uv sync
 # 啟動 Streamlit 網頁介面
 uv run streamlit run app.py
 
-# 或使用命令列批次處理（預設停發日為 2026-12-01，可透過 --stop-date 調整）
-uv run python check_pi_status.py <Backlog檔案路徑.xlsx> --stop-date 2026-12-01
+# 或使用命令列批次處理
+uv run python check_pi_status.py <Backlog檔案路徑.xlsx>
 ```
-
-## 部署至 Streamlit Community Cloud
-
-1. 前往 [Streamlit Community Cloud](https://share.streamlit.io/) 並登入 GitHub 帳號。
-2. 選擇本 Repository，設定 Branch 為 `main`、Main file path 為 `app.py`。
-3. 點擊 Deploy 即可完成部署。
 
 ## 資料安全說明
 
