@@ -1,10 +1,19 @@
-"""SAP Backlog 人工 PI 狀態與 2027 調價／報價效期判斷工具。
+"""SAP Backlog 人工 PI 狀態（雙放行邏輯）與 2027 調價／報價效期判斷工具。
 
-一、 人工 PI 判斷規則（訂單層級）：
-- 以訂單編號（預設 `Sales Doc.`）分組，檢查整張訂單底下的每一個 Line item。
-- 全部 Line item 皆有確認交期（預設 `Con Deliv. dat`），且（若啟用停發日規則）所有 Line item 的
-  `Response Date` 均早於停止自動發送 PI 起始日（預設 `2026-12-01`，含當日視為已停發）→ 判定為「已發PI」。
-- 任一 Line item 缺少確認交期，或任一 Line item 的 `Response Date >= 停發日` → 判定為「未發PI」。
+一、 雙軌人工 PI 放行邏輯：
+- 系統 Auto PI 認定（兩套邏輯共用）：
+  整張訂單所有 Line item 皆有確認交期（`Con Deliv. dat`），且所有項次 `Response Date < 停止自動發PI起日`
+  （預設 `2026-12-01`，含當日視為系統已停發）→ 判定為「已發Auto PI（無須再發）」。
+- 邏輯一｜逐項放行（By Line Item，一般客戶／經銷商適用）：
+  以「單一項次（Line item）」為單位判斷，不受同張訂單其他項次是否缺交期或需改價影響。
+  * 整張單為 Auto PI → 「已發Auto PI（無須再發）」
+  * 本項已登錄於人工 PI 已發送紀錄表 → 「已發人工PI（無須再發）」
+  * 否則僅檢查本項自身條件：本項有交期且本項免改價 → 「可發PI」；本項缺交期、需改新價、需延長報價效期或有交期但查無報價效期 → 「不可發PI」。
+- 邏輯二｜整單齊發（直客全項齊發適用）：
+  以「整張訂單（Sales Doc.）」為單位判斷，直客須等整張單所有未發項次交期齊全且免改價方可發 PI。
+  * 整張單為 Auto PI → 「已發Auto PI（無須再發）」
+  * 整張單全數項次皆已於人工 PI 紀錄表核銷 → 「已發人工PI（無須再發）」
+  * 否則檢查同張單所有尚未核銷項次：全部未發項有交期且全免改價 → 「可發PI」；任一未發項缺交期或需改價／延長效期 → 「不可發PI」。
 
 二、 2027 改新價與報價效期延長判斷規則（Line item 層級，並彙總至訂單層級）：
 - 規則公告／生效日（無論 MAT 或 MEU 區域，一律統一自 `2026-12-01` 起執行）。
@@ -63,11 +72,61 @@ ACTION_PENDING = "待回單 / 待查效期"
 ACTION_APPLIED_NEW = "免改價（已套用新價）"
 ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）"
 
-# PI 放行狀態常數
+# PI 放行狀態常數與雙邏輯欄名常數
+DUAL_LOGIC_VERSION = "2.0"
 RELEASE_CAN_SEND = "可發PI"
 RELEASE_BLOCKED = "不可發PI"
 RELEASE_ALREADY_SENT = "已發Auto PI（無須再發）"
 RELEASE_MANUAL_SENT = "已發人工PI（無須再發）"
+
+COL_ITEM_RELEASE = "可否發PI_逐項(By Line Item)"
+COL_ITEM_BLOCK_REASON = "不可發PI原因_逐項"
+COL_ORDER_RELEASE = "可否發PI_整單(直客全項齊發)"
+COL_ORDER_BLOCK_REASON = "不可發PI原因_整單"
+
+# 雙邏輯與核心欄位說明（供 Excel 統計摘要與 Web 介面共用）
+FIELD_GUIDE_ROWS = [
+    (
+        COL_ITEM_RELEASE,
+        "邏輯一｜逐項放行（By Line Item）",
+        "一般客戶／經銷商適用。僅看本筆 Line item 自身狀態：本項未發過 PI、本項有確認交期且免改價即判定「可發PI」，不受同訂單其他項次缺交期或需改價影響。",
+    ),
+    (
+        COL_ITEM_BLOCK_REASON,
+        "邏輯一｜逐項放行（By Line Item）",
+        "列出本筆 Line item 無法發 PI 的具體原因（本項缺交期／本項需改新價／本項需延長報價效期／本項待查報價效期）。",
+    ),
+    (
+        COL_ORDER_RELEASE,
+        "邏輯二｜整單齊發（直客全項齊發）",
+        "直客適用。須待整張訂單所有尚未發送的項次全部有確認交期且全數免改價，才判定「可發PI」；只要同單有任一未發項缺交期或需改價即判定「不可發PI」。",
+    ),
+    (
+        COL_ORDER_BLOCK_REASON,
+        "邏輯二｜整單齊發（直客全項齊發）",
+        "彙總整張訂單中尚未發送項次的阻擋原因與項數（例如：整單缺交期 1 項；整單需改新價 1 項）。",
+    ),
+    (
+        "逐項可發PI項數 / 逐項可發PI_Item",
+        "訂單彙總輔助欄",
+        "顯示該張訂單目前符合「邏輯一（逐項）」可發 PI 的項數與對應 Item 編號。即使整單為「不可發PI」，一般客戶仍可依此欄位先發該些項次。",
+    ),
+    (
+        "本項人工PI核銷 / 人工PI發送日期",
+        "紀錄表核銷欄",
+        "比對人工 PI 已發送紀錄表（以 SO + Item No. 比對）之結果：Auto PI、已發人工PI、尚未發送；已發者自動排除，避免重複發送。",
+    ),
+    (
+        "本項調價處置 / 訂單調價處置",
+        "2027 價格調漲判斷",
+        "前者為單一 Line item 之調價處置，後者為整張訂單最優先之調價處置（需改新價／需延長報價效期 / 改新價／待回單 / 待查效期／免改價）。",
+    ),
+    (
+        "整張訂單PI狀態",
+        "訂單進度總覽",
+        "區分：已發Auto PI（停發日前全有交期）、已發人工PI（紀錄表全項核銷）、未發PI（部分已發人工PI）、未發PI。",
+    ),
+]
 
 # 人工 PI 紀錄表常見欄位候選（不分大小寫）
 MANUAL_ORDER_COL_CANDIDATES = [
@@ -644,7 +703,49 @@ def analyze_backlog(
         else:
             order_price_action = ACTION_KEEP_OLD
 
-        # 整合人工 PI 紀錄表之訂單 PI 狀態與放行判斷
+        # 逐項放行判斷（By Line Item：一般客戶適用，只看本項自己，不管同單其他項）
+        item_can_send_list: list[str] = []
+        item_block_reason_list: list[str] = []
+        for idx_row, item_row in grp.iterrows():
+            if is_auto_pi:
+                item_can_send_list.append(RELEASE_ALREADY_SENT)
+                item_block_reason_list.append("")
+            elif has_manual_log and bool(item_row["_manual_logged"]):
+                item_can_send_list.append(RELEASE_MANUAL_SENT)
+                item_block_reason_list.append("")
+            else:
+                it_reasons: list[str] = []
+                if not bool(item_row["_has_deliv"]):
+                    it_reasons.append("本項缺交期")
+                p_act = item_row["本項調價處置"]
+                if p_act == ACTION_REPRICE:
+                    it_reasons.append("本項需改新價")
+                elif p_act == ACTION_EXTEND_OR_REPRICE:
+                    it_reasons.append("本項需延長報價效期")
+                elif p_act == ACTION_PENDING and bool(item_row["_has_deliv"]):
+                    it_reasons.append("本項待查報價效期")
+
+                if it_reasons:
+                    item_can_send_list.append(RELEASE_BLOCKED)
+                    item_block_reason_list.append("；".join(it_reasons))
+                else:
+                    item_can_send_list.append(RELEASE_CAN_SEND)
+                    item_block_reason_list.append("")
+
+        df.loc[grp.index, "可否發PI_逐項(By Line Item)"] = item_can_send_list
+        df.loc[grp.index, "不可發PI原因_逐項"] = item_block_reason_list
+
+        item_can_send_cnt = sum(1 for x in item_can_send_list if x == RELEASE_CAN_SEND)
+        item_blocked_cnt = sum(1 for x in item_can_send_list if x == RELEASE_BLOCKED)
+        item_can_send_ids = (
+            _join_item_ids(
+                grp.loc[[x == RELEASE_CAN_SEND for x in item_can_send_list], item_col]
+            )
+            if item_col in grp.columns
+            else ""
+        )
+
+        # 整合人工 PI 紀錄表之整單放行判斷（直客適用：須整張單所有未發項次均齊交期且免改價）
         block_reasons: list[str] = []
         if is_auto_pi:
             pi_status = "已發Auto PI"
@@ -659,7 +760,6 @@ def analyze_backlog(
             can_send_pi = RELEASE_MANUAL_SENT
             block_reason_str = ""
         else:
-            # 尚未發送完畢：針對「未登錄於紀錄表的剩餘項次」判定交期與調價是否阻擋
             target_grp = grp.loc[~grp["_manual_logged"]] if has_manual_log else grp
             t_without_deliv = int((~target_grp["_has_deliv"]).sum())
             t_reprice = int((target_grp["本項調價處置"] == ACTION_REPRICE).sum())
@@ -679,13 +779,13 @@ def analyze_backlog(
                 detail_status = "停發日起回覆(全有交期)"
 
             if t_without_deliv > 0:
-                block_reasons.append(f"缺交期 {t_without_deliv} 項")
+                block_reasons.append(f"整單缺交期 {t_without_deliv} 項")
             if t_reprice > 0:
-                block_reasons.append(f"需改新價 {t_reprice} 項")
+                block_reasons.append(f"整單需改新價 {t_reprice} 項")
             if t_extend > 0:
-                block_reasons.append(f"需延長報價效期 {t_extend} 項")
+                block_reasons.append(f"整單需延長報價效期 {t_extend} 項")
             if t_pending > 0 and t_without_deliv == 0:
-                block_reasons.append(f"待查報價效期 {t_pending} 項")
+                block_reasons.append(f"整單待查報價效期 {t_pending} 項")
 
             if block_reasons:
                 can_send_pi = RELEASE_BLOCKED
@@ -738,8 +838,11 @@ def analyze_backlog(
 
         record: dict[str, Any] = {
             order_col: order_id,
-            "是否可發PI": can_send_pi,
-            "不可發PI原因": block_reason_str,
+            COL_ORDER_RELEASE: can_send_pi,
+            COL_ORDER_BLOCK_REASON: block_reason_str,
+            "逐項可發PI項數": item_can_send_cnt,
+            "逐項不可發PI項數": item_blocked_cnt,
+            "逐項可發PI_Item": item_can_send_ids,
             "整張訂單PI狀態": pi_status,
             "人工PI紀錄比對": manual_match_status,
             "最新人工PI發送日": latest_manual_sent_date,
@@ -779,7 +882,7 @@ def analyze_backlog(
 
     order_summary = pd.DataFrame(order_records)
 
-    # 排序：可發PI（立即放行）-> 不可發PI -> 已發人工PI（無須再發）-> 已發Auto PI（無須再發）
+    # 排序：可發PI（整單可立即放行）-> 不可發PI（其中有逐項可發項目優先）-> 已發人工PI -> 已發Auto PI
     release_rank = {
         RELEASE_CAN_SEND: 0,
         RELEASE_BLOCKED: 1,
@@ -793,27 +896,31 @@ def analyze_backlog(
         "已發人工PI（紀錄表全項核銷）": 3,
         "全部有交期(Auto PI)": 4,
     }
-    order_summary["_rrank"] = order_summary["是否可發PI"].map(release_rank)
+    order_summary["_rrank"] = order_summary[COL_ORDER_RELEASE].map(release_rank)
+    order_summary["_has_item_send"] = (order_summary["逐項可發PI項數"] == 0).astype(int)
     order_summary["_drank"] = order_summary["PI判斷分類"].map(detail_rank)
     order_summary = (
-        order_summary.sort_values(["_rrank", "_drank", order_col], ascending=[True, True, True])
-        .drop(columns=["_rrank", "_drank"])
+        order_summary.sort_values(
+            ["_rrank", "_has_item_send", "_drank", order_col],
+            ascending=[True, True, True, True],
+        )
+        .drop(columns=["_rrank", "_has_item_send", "_drank"])
         .reset_index(drop=True)
     )
 
     unissued_orders = order_summary.loc[
-        order_summary["是否可發PI"].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED])
+        order_summary[COL_ORDER_RELEASE].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED])
     ].copy()
     manual_sent_orders = order_summary.loc[
-        order_summary["是否可發PI"] == RELEASE_MANUAL_SENT
+        order_summary[COL_ORDER_RELEASE] == RELEASE_MANUAL_SENT
     ].copy()
     unfixed_orders = order_summary.loc[order_summary["Fix未鎖定項數"] > 0].copy()
 
     # 將訂單層級判斷回填到明細表
     merge_cols = [
         order_col,
-        "是否可發PI",
-        "不可發PI原因",
+        COL_ORDER_RELEASE,
+        COL_ORDER_BLOCK_REASON,
         "整張訂單PI狀態",
         "人工PI紀錄比對",
         "PI判斷分類",
@@ -829,7 +936,7 @@ def analyze_backlog(
     if has_manual_log:
         detail_df["本項人工PI核銷"] = detail_df.apply(
             lambda r: "Auto PI"
-            if r["是否可發PI"] == RELEASE_ALREADY_SENT
+            if r[COL_ORDER_RELEASE] == RELEASE_ALREADY_SENT
             else ("已發人工PI" if r["_manual_logged"] else "尚未發送"),
             axis=1,
         )
@@ -850,6 +957,67 @@ def analyze_backlog(
     ]
     detail_df = detail_df.drop(columns=helper_cols)
 
+    # 邏輯一專表：逐項待發PI明細(By Line Item)（一般客戶作業主表，僅留未發項目，可發PI 排最前）
+    line_item_todo_cols = [
+        c
+        for c in [
+            COL_ITEM_RELEASE,
+            COL_ITEM_BLOCK_REASON,
+            COL_ORDER_RELEASE,
+            COL_ORDER_BLOCK_REASON,
+            "本項人工PI核銷",
+            "人工PI發送日期",
+            "本項調價處置",
+            "調價規則明細",
+            "整張訂單PI狀態",
+            "區域(RBU)",
+            order_col,
+            item_col,
+            "Sold-to Name(F)",
+            "PO No.",
+            "Model",
+            "Order Quantity",
+            "Net value",
+            "Curr.",
+            "本項有無交期",
+            deliv_col,
+            resp_col,
+            "Fix鎖定狀態",
+            "是否專案報價",
+            DEFAULT_QUOTE_NO_COL,
+            DEFAULT_QUOTE_VALID_COL,
+            DEFAULT_ORDER_DATE_COL,
+            DEFAULT_PRICING_DATE_COL,
+            DEFAULT_NEED_DATE_COL,
+        ]
+        if c in detail_df.columns
+    ]
+    line_item_todo_df = detail_df.loc[
+        detail_df[COL_ITEM_RELEASE].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED])
+    ][line_item_todo_cols].copy()
+    line_item_todo_df["_irank"] = line_item_todo_df[COL_ITEM_RELEASE].map(
+        {RELEASE_CAN_SEND: 0, RELEASE_BLOCKED: 1}
+    )
+    if item_col in line_item_todo_df.columns:
+        line_item_todo_df["_item_num"] = pd.to_numeric(
+            line_item_todo_df[item_col], errors="coerce"
+        ).fillna(10**9)
+        line_item_todo_df["_item_str"] = line_item_todo_df[item_col].astype(str)
+        line_item_todo_df = (
+            line_item_todo_df.sort_values(
+                ["_irank", order_col, "_item_num", "_item_str"],
+                ascending=[True, True, True, True],
+            )
+            .drop(columns=["_irank", "_item_num", "_item_str"])
+            .reset_index(drop=True)
+        )
+    else:
+        line_item_todo_df = (
+            line_item_todo_df.sort_values(["_irank", order_col], ascending=[True, True])
+            .drop(columns=["_irank"])
+            .reset_index(drop=True)
+        )
+
     # 需改新價 / 延長效期 / 待回單查效期明細清單（專表）
     action_rank = {
         ACTION_REPRICE: 0,
@@ -861,8 +1029,10 @@ def analyze_backlog(
     price_action_cols = [
         c
         for c in [
-            "是否可發PI",
-            "不可發PI原因",
+            COL_ITEM_RELEASE,
+            COL_ITEM_BLOCK_REASON,
+            COL_ORDER_RELEASE,
+            COL_ORDER_BLOCK_REASON,
             "本項人工PI核銷",
             "人工PI發送日期",
             "本項調價處置",
@@ -898,6 +1068,11 @@ def analyze_backlog(
         .reset_index(drop=True)
     )
 
+    # 雙邏輯差異統計：逐項可發PI、但整單邏輯被擋（直客需等整單齊）
+    diff_mask = (detail_df[COL_ITEM_RELEASE] == RELEASE_CAN_SEND) & (
+        detail_df[COL_ORDER_RELEASE] == RELEASE_BLOCKED
+    )
+
     stats = {
         "source_file": resolved_name,
         "sheet_name": target_sheet,
@@ -914,18 +1089,29 @@ def analyze_backlog(
         "excluded_rows": excluded_count,
         "valid_line_items": int(len(detail_df)),
         "total_orders": int(len(order_summary)),
-        "can_send_pi_orders": int((order_summary["是否可發PI"] == RELEASE_CAN_SEND).sum()),
-        "blocked_pi_orders": int((order_summary["是否可發PI"] == RELEASE_BLOCKED).sum()),
-        "manual_sent_orders": int((order_summary["是否可發PI"] == RELEASE_MANUAL_SENT).sum()),
+        # 邏輯一｜逐項放行（By Line Item）統計
+        "item_can_send_count": int((detail_df[COL_ITEM_RELEASE] == RELEASE_CAN_SEND).sum()),
+        "item_can_send_orders": int((order_summary["逐項可發PI項數"] > 0).sum()),
+        "item_blocked_count": int((detail_df[COL_ITEM_RELEASE] == RELEASE_BLOCKED).sum()),
+        "item_blocked_orders": int((order_summary["逐項不可發PI項數"] > 0).sum()),
+        "item_todo_count": int(len(line_item_todo_df)),
+        "item_manual_sent_count": int((detail_df[COL_ITEM_RELEASE] == RELEASE_MANUAL_SENT).sum()),
+        "item_auto_sent_count": int((detail_df[COL_ITEM_RELEASE] == RELEASE_ALREADY_SENT).sum()),
+        "diff_can_send_items": int(diff_mask.sum()),
+        "diff_can_send_orders": int(detail_df.loc[diff_mask, order_col].nunique()),
+        # 邏輯二｜整單齊發（直客全項齊發）統計
+        "can_send_pi_orders": int((order_summary[COL_ORDER_RELEASE] == RELEASE_CAN_SEND).sum()),
+        "blocked_pi_orders": int((order_summary[COL_ORDER_RELEASE] == RELEASE_BLOCKED).sum()),
+        "manual_sent_orders": int((order_summary[COL_ORDER_RELEASE] == RELEASE_MANUAL_SENT).sum()),
         "partial_manual_sent_orders": int((order_summary["整張訂單PI狀態"] == "未發PI（部分已發人工PI）").sum()),
-        "issued_orders": int((order_summary["是否可發PI"] == RELEASE_ALREADY_SENT).sum()),
+        "issued_orders": int((order_summary[COL_ORDER_RELEASE] == RELEASE_ALREADY_SENT).sum()),
         "unissued_orders": int(len(unissued_orders)),
         "all_missing_orders": int((unissued_orders["PI判斷分類"] == "全部無交期").sum()),
         "partial_missing_orders": int((unissued_orders["PI判斷分類"] == "部分有交期").sum()),
         "after_stop_date_orders": int((unissued_orders["PI判斷分類"] == "停發日起回覆(全有交期)").sum()),
-        "issued_line_items": int((detail_df["是否可發PI"] == RELEASE_ALREADY_SENT).sum()),
+        "issued_line_items": int((detail_df[COL_ORDER_RELEASE] == RELEASE_ALREADY_SENT).sum()),
         "manual_sent_line_items": int((detail_df["本項人工PI核銷"] == "已發人工PI").sum()),
-        "unissued_line_items": int(detail_df["是否可發PI"].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED]).sum()),
+        "unissued_line_items": int(detail_df[COL_ORDER_RELEASE].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED]).sum()),
         "missing_deliv_line_items": int((detail_df["本項有無交期"] == "無交期").sum()),
         "after_stop_line_items": int((detail_df["本項是否停發日起回覆"] == "是").sum()),
         "unfixed_orders": int(len(unfixed_orders)),
@@ -946,6 +1132,7 @@ def analyze_backlog(
     return {
         "stats": stats,
         "order_summary": order_summary,
+        "line_item_todo_df": line_item_todo_df,
         "unissued_orders": unissued_orders,
         "manual_sent_orders": manual_sent_orders,
         "unfixed_orders": unfixed_orders,
@@ -1043,8 +1230,8 @@ def _build_summary_sheet(
     stats: dict[str, Any],
     unfixed_orders: pd.DataFrame,
 ) -> None:
-    """建立「統計摘要」工作表。"""
-    ws["A1"] = "人工 PI 與 2027 調價／報價效期判斷摘要報告"
+    """建立「統計摘要」工作表（含雙邏輯 KPI 與欄位說明表）。"""
+    ws["A1"] = "人工 PI（雙軌放行邏輯）與 2027 調價／報價效期判斷摘要報告"
     ws["A1"].font = FONT_TITLE
     ws.merge_cells("A1:D1")
 
@@ -1084,18 +1271,102 @@ def _build_summary_sheet(
         cell.border = BORDER_CELL
 
     kpi_data = [
-        ("PI放行結論", "可發PI（立即放行）", stats["can_send_pi_orders"], "尚有未發項次、未發項交期已齊且全免改價"),
-        ("PI放行結論", "不可發PI（攔截待處理）", stats["blocked_pi_orders"], "未發項尚缺交期，或含需改新價／延長報價效期"),
-        ("PI放行結論", "已發人工PI（無須再發）", stats["manual_sent_orders"], f"紀錄表全項核銷（共 {stats['manual_sent_line_items']} 筆明細已登記；另 {stats['partial_manual_sent_orders']} 張部分已發）"),
-        ("PI放行結論", "已發Auto PI（無須再發）", stats["issued_orders"], "停發日前全部有交期（系統自動發送）"),
-        ("人工PI｜訂單", "有效訂單總數", stats["total_orders"], f"共 {stats['valid_line_items']} 筆 Line item"),
-        ("人工PI｜訂單", "仍待處理訂單數（可發+不可發）", stats["unissued_orders"], "詳見「未發PI清單」"),
-        ("2027調價｜明細", "需改新價（無報價單）", stats["reprice_items"], f"涉及 {stats['reprice_orders']} 張訂單｜不符合舊價規則且 Pricing Date < {stats['new_price_date']}"),
-        ("2027調價｜明細", "需延長報價效期 / 改新價（有報價單）", stats["extend_quote_items"], f"涉及 {stats['extend_quote_orders']} 張訂單｜效期 < {stats['quote_safe_date']} 且交期 > {stats['cutoff_ship_date']}"),
-        ("2027調價｜明細", "待回單 / 待查效期", stats["pending_price_items"], f"涉及 {stats['pending_price_orders']} 張訂單｜過渡期尚未回單或查無報價效期"),
-        ("2027調價｜明細", "免改價（已套用 2027 新價）", stats["applied_new_price_items"], f"Pricing Date >= {stats['new_price_date']}（已改新價免重改）"),
-        ("2027調價｜明細", "免改價（維持舊價 / 報價價）", stats["keep_old_price_items"], "符合舊價規則或報價單效期 >= 安全效期日"),
-        ("風險複核", "Fix 未鎖定訂單數", stats["unfixed_orders"], f"共 {stats['unfixed_line_items']} 筆有交期但 Fix 空白"),
+        (
+            "邏輯一｜逐項放行(一般客戶)",
+            "逐項可發PI（Line item 數）",
+            stats["item_can_send_count"],
+            f"涉及 {stats['item_can_send_orders']} 張訂單｜本項未發、有交期且免改價（不受同單其他項缺交期影響）",
+        ),
+        (
+            "邏輯一｜逐項放行(一般客戶)",
+            "逐項不可發PI（Line item 數）",
+            stats["item_blocked_count"],
+            f"涉及 {stats['item_blocked_orders']} 張訂單｜本項缺交期，或本項需改新價／延長效期／待查效期",
+        ),
+        (
+            "邏輯一｜逐項放行(一般客戶)",
+            "逐項可發但整單被擋（差異筆數）",
+            stats["diff_can_send_items"],
+            f"涉及 {stats['diff_can_send_orders']} 張訂單｜一般客戶可先發這些項次；直客須等整單其餘項次齊發",
+        ),
+        (
+            "邏輯一｜逐項放行(一般客戶)",
+            "已發人工PI（Line item 數）",
+            stats["item_manual_sent_count"],
+            "紀錄表已核銷項次（無須再發）",
+        ),
+        (
+            "邏輯一｜逐項放行(一般客戶)",
+            "已發Auto PI（Line item 數）",
+            stats["item_auto_sent_count"],
+            "停發日前整張單全有交期（系統自動發送，無須再發）",
+        ),
+        (
+            "邏輯二｜整單齊發(直客)",
+            "整單可發PI（訂單張數）",
+            stats["can_send_pi_orders"],
+            "尚有未發項次、且整張單所有未發項次皆有交期並全免改價",
+        ),
+        (
+            "邏輯二｜整單齊發(直客)",
+            "整單不可發PI（訂單張數）",
+            stats["blocked_pi_orders"],
+            "整張單任一未發項次缺交期，或含需改新價／延長報價效期",
+        ),
+        (
+            "邏輯二｜整單齊發(直客)",
+            "整單已發人工PI（訂單張數）",
+            stats["manual_sent_orders"],
+            f"紀錄表全項核銷（另 {stats['partial_manual_sent_orders']} 張為部分已發人工PI）",
+        ),
+        (
+            "邏輯二｜整單齊發(直客)",
+            "整單已發Auto PI（訂單張數）",
+            stats["issued_orders"],
+            "停發日前全部有交期（系統自動發送）",
+        ),
+        (
+            "整體規模",
+            "有效訂單總數 / 明細筆數",
+            stats["total_orders"],
+            f"共 {stats['valid_line_items']} 筆 Line item（逐項待處理 {stats['item_todo_count']} 筆 / 整單待處理 {stats['unissued_orders']} 張）",
+        ),
+        (
+            "2027調價｜明細",
+            "需改新價（無報價單）",
+            stats["reprice_items"],
+            f"涉及 {stats['reprice_orders']} 張訂單｜不符合舊價規則且 Pricing Date < {stats['new_price_date']}",
+        ),
+        (
+            "2027調價｜明細",
+            "需延長報價效期 / 改新價（有報價單）",
+            stats["extend_quote_items"],
+            f"涉及 {stats['extend_quote_orders']} 張訂單｜效期 < {stats['quote_safe_date']} 且交期 > {stats['cutoff_ship_date']}",
+        ),
+        (
+            "2027調價｜明細",
+            "待回單 / 待查效期",
+            stats["pending_price_items"],
+            f"涉及 {stats['pending_price_orders']} 張訂單｜過渡期尚未回單或查無報價效期",
+        ),
+        (
+            "2027調價｜明細",
+            "免改價（已套用 2027 新價）",
+            stats["applied_new_price_items"],
+            f"Pricing Date >= {stats['new_price_date']}（已改新價免重改）",
+        ),
+        (
+            "2027調價｜明細",
+            "免改價（維持舊價 / 報價價）",
+            stats["keep_old_price_items"],
+            "符合舊價規則或報價單效期 >= 安全效期日",
+        ),
+        (
+            "風險複核",
+            "Fix 未鎖定訂單數",
+            stats["unfixed_orders"],
+            f"共 {stats['unfixed_line_items']} 筆有交期但 Fix 空白",
+        ),
     ]
     for offset, row_data in enumerate(kpi_data, start=1):
         r = start_row + offset
@@ -1105,10 +1376,12 @@ def _build_summary_sheet(
                 FONT_BOLD
                 if row_data[1]
                 in (
-                    "可發PI（立即放行）",
-                    "不可發PI（攔截待處理）",
-                    "已發人工PI（無須再發）",
-                    "已發Auto PI（無須再發）",
+                    "逐項可發PI（Line item 數）",
+                    "逐項不可發PI（Line item 數）",
+                    "整單可發PI（訂單張數）",
+                    "整單不可發PI（訂單張數）",
+                    "整單已發人工PI（訂單張數）",
+                    "整單已發Auto PI（訂單張數）",
                     "需改新價（無報價單）",
                     "需延長報價效期 / 改新價（有報價單）",
                 )
@@ -1118,68 +1391,110 @@ def _build_summary_sheet(
             if c_idx == 3:
                 cell.number_format = "#,##0"
                 cell.alignment = Alignment(horizontal="right", vertical="center")
-            if row_data[1] == "可發PI（立即放行）":
+            if row_data[1] in ("逐項可發PI（Line item 數）", "整單可發PI（訂單張數）"):
                 cell.fill = FILL_CAN_SEND
-            elif row_data[1] in ("不可發PI（攔截待處理）", "需改新價（無報價單）"):
+            elif row_data[1] in ("逐項不可發PI（Line item 數）", "整單不可發PI（訂單張數）", "需改新價（無報價單）"):
                 cell.fill = FILL_UNISSUED
             elif row_data[1] == "需延長報價效期 / 改新價（有報價單）":
                 cell.fill = FILL_EXTEND
-            elif row_data[1] in ("已發人工PI（無須再發）", "已發Auto PI（無須再發）"):
+            elif row_data[1] in (
+                "已發人工PI（Line item 數）",
+                "已發Auto PI（Line item 數）",
+                "整單已發人工PI（訂單張數）",
+                "整單已發Auto PI（訂單張數）",
+            ):
                 cell.fill = FILL_ISSUED
-            elif row_data[1] in ("待回單 / 待查效期", "Fix 未鎖定訂單數") and row_data[2] > 0:
+            elif row_data[1] in ("逐項可發但整單被擋（差異筆數）", "待回單 / 待查效期", "Fix 未鎖定訂單數") and row_data[2] > 0:
                 cell.fill = FILL_WARN
 
-    ws.column_dimensions["A"].width = 20
+    # 雙放行邏輯與核心欄位說明表
+    guide_title_row = start_row + len(kpi_data) + 2
+    ws.cell(row=guide_title_row, column=1, value="雙放行邏輯與報表核心欄位說明").font = FONT_TITLE
+    ws.merge_cells(start_row=guide_title_row, start_column=1, end_row=guide_title_row, end_column=4)
+
+    guide_header_row = guide_title_row + 1
+    guide_headers = ["欄位名稱", "所屬邏輯 / 分類", "適用情境與判斷說明"]
+    ws.cell(row=guide_header_row, column=1, value=guide_headers[0])
+    ws.cell(row=guide_header_row, column=2, value=guide_headers[1])
+    ws.cell(row=guide_header_row, column=3, value=guide_headers[2])
+    ws.merge_cells(start_row=guide_header_row, start_column=3, end_row=guide_header_row, end_column=4)
+    for c_idx in range(1, 5):
+        cell = ws.cell(row=guide_header_row, column=c_idx)
+        cell.fill = FILL_HEADER
+        cell.font = FONT_HEADER
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = BORDER_CELL
+
+    for g_offset, (col_name, category, desc) in enumerate(FIELD_GUIDE_ROWS, start=1):
+        r = guide_header_row + g_offset
+        ws.cell(row=r, column=1, value=col_name).font = FONT_BOLD
+        ws.cell(row=r, column=2, value=category).font = FONT_BODY
+        ws.cell(row=r, column=3, value=desc).font = FONT_BODY
+        ws.merge_cells(start_row=r, start_column=3, end_row=r, end_column=4)
+        for c_idx in range(1, 5):
+            cell = ws.cell(row=r, column=c_idx)
+            cell.border = BORDER_CELL
+            cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.row_dimensions[r].height = 30
+
+    ws.column_dimensions["A"].width = 30
     ws.column_dimensions["B"].width = 36
-    ws.column_dimensions["C"].width = 16
+    ws.column_dimensions["C"].width = 24
     ws.column_dimensions["D"].width = 62
 
 
 def build_report_workbook(result: dict[str, Any]) -> openpyxl.Workbook:
-    """建立五工作表 Excel 報表物件。"""
+    """建立六工作表 Excel 報表物件（同時涵蓋逐項與整單雙軌邏輯）。"""
     wb = openpyxl.Workbook()
     ws_summary = wb.active
     ws_summary.title = "統計摘要"
     _build_summary_sheet(ws_summary, result["stats"], result["unfixed_orders"])
 
-    ws_unissued = wb.create_sheet("未發PI清單")
+    ws_item_todo = wb.create_sheet("逐項待發PI明細(By Line Item)")
+    _write_df_to_sheet(
+        ws_item_todo,
+        result["line_item_todo_df"],
+        highlight_cols=[COL_ITEM_RELEASE, COL_ORDER_RELEASE, "本項調價處置", "整張訂單PI狀態"],
+    )
+
+    ws_unissued = wb.create_sheet("整單待發PI清單(直客整單)")
     _write_df_to_sheet(
         ws_unissued,
         result["unissued_orders"],
-        highlight_cols=["是否可發PI", "整張訂單PI狀態", "訂單調價處置"],
+        highlight_cols=[COL_ORDER_RELEASE, "整張訂單PI狀態", "訂單調價處置"],
     )
 
     ws_price = wb.create_sheet("需改新價與效期延長清單")
     _write_df_to_sheet(
         ws_price,
         result["price_action_df"],
-        highlight_cols=["是否可發PI", "本項調價處置", "整張訂單PI狀態"],
+        highlight_cols=[COL_ITEM_RELEASE, COL_ORDER_RELEASE, "本項調價處置", "整張訂單PI狀態"],
     )
 
     ws_orders = wb.create_sheet("全部訂單彙總")
     _write_df_to_sheet(
         ws_orders,
         result["order_summary"],
-        highlight_cols=["是否可發PI", "整張訂單PI狀態", "訂單調價處置"],
+        highlight_cols=[COL_ORDER_RELEASE, "整張訂單PI狀態", "訂單調價處置"],
     )
 
     ws_detail = wb.create_sheet("原始明細_含PI與調價狀態")
     _write_df_to_sheet(
         ws_detail,
         result["detail_df"],
-        highlight_cols=["是否可發PI", "整張訂單PI狀態", "訂單調價處置", "本項調價處置"],
+        highlight_cols=[COL_ITEM_RELEASE, COL_ORDER_RELEASE, "整張訂單PI狀態", "訂單調價處置", "本項調價處置"],
     )
     return wb
 
 
 def export_report(result: dict[str, Any], output_path: Path) -> None:
-    """輸出五工作表 Excel 報表至指定路徑。"""
+    """輸出六工作表 Excel 報表至指定路徑。"""
     wb = build_report_workbook(result)
     wb.save(output_path)
 
 
 def export_report_bytes(result: dict[str, Any]) -> bytes:
-    """輸出五工作表 Excel 報表並回傳位元組內容（供 Streamlit 下載使用）。"""
+    """輸出六工作表 Excel 報表並回傳位元組內容（供 Streamlit 下載使用）。"""
     wb = build_report_workbook(result)
     buf = BytesIO()
     wb.save(buf)
@@ -1271,9 +1586,17 @@ def main() -> None:
     print(f"停止自動發PI起日：{s['auto_pi_stop_date'] or '未啟用'} ｜ 排除非訂單列：{s['excluded_rows']} 筆")
     print(f"有效訂單總數：{s['total_orders']} 張（{s['valid_line_items']} 筆 Line item）")
     print(
-        f"  [PI放行結論] 可發PI：{s['can_send_pi_orders']} 張 ｜ 不可發PI：{s['blocked_pi_orders']} 張 ｜ "
-        f"已發人工PI（無須再發）：{s['manual_sent_orders']} 張（另有 {s['partial_manual_sent_orders']} 張部分已發） ｜ "
-        f"已發Auto PI（無須再發）：{s['issued_orders']} 張"
+        f"  [邏輯一｜逐項 By Line Item] 可發PI：{s['item_can_send_count']} 筆（涉及 {s['item_can_send_orders']} 張單） ｜ "
+        f"不可發PI：{s['item_blocked_count']} 筆（涉及 {s['item_blocked_orders']} 張單） ｜ "
+        f"已發人工PI：{s['item_manual_sent_count']} 筆 ｜ 已發Auto PI：{s['item_auto_sent_count']} 筆"
+    )
+    print(
+        f"  [邏輯二｜整單 直客全項齊發] 可發PI：{s['can_send_pi_orders']} 張 ｜ 不可發PI：{s['blocked_pi_orders']} 張 ｜ "
+        f"已發人工PI：{s['manual_sent_orders']} 張（另有 {s['partial_manual_sent_orders']} 張部分已發） ｜ "
+        f"已發Auto PI：{s['issued_orders']} 張"
+    )
+    print(
+        f"  [雙邏輯差異] 逐項可發PI但整單被擋：{s['diff_can_send_items']} 筆（涉及 {s['diff_can_send_orders']} 張單）"
     )
     print(
         f"  [2027調價] 需改新價：{s['reprice_items']} 筆（{s['reprice_orders']} 張單） ｜ "

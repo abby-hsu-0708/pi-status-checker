@@ -1,4 +1,4 @@
-"""SAP Backlog 人工 PI 狀態與 2027 調價／報價效期判斷 Streamlit 網頁應用（支援雙檔核銷）。"""
+"""SAP Backlog 人工 PI 狀態（雙軌放行邏輯）與 2027 調價／報價效期判斷 Streamlit 網頁應用。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import streamlit as st
 import check_pi_status
 
 # 防止 Streamlit Cloud 熱重載時 sys.modules 仍快取舊版 check_pi_status 模組導致 ImportError
-if not hasattr(check_pi_status, "RELEASE_MANUAL_SENT"):
+if not hasattr(check_pi_status, "DUAL_LOGIC_VERSION"):
     check_pi_status = importlib.reload(check_pi_status)
 
 ACTION_APPLIED_NEW = check_pi_status.ACTION_APPLIED_NEW
@@ -24,6 +24,11 @@ RELEASE_CAN_SEND = check_pi_status.RELEASE_CAN_SEND
 RELEASE_BLOCKED = check_pi_status.RELEASE_BLOCKED
 RELEASE_MANUAL_SENT = check_pi_status.RELEASE_MANUAL_SENT
 RELEASE_ALREADY_SENT = check_pi_status.RELEASE_ALREADY_SENT
+COL_ITEM_RELEASE = check_pi_status.COL_ITEM_RELEASE
+COL_ITEM_BLOCK_REASON = check_pi_status.COL_ITEM_BLOCK_REASON
+COL_ORDER_RELEASE = check_pi_status.COL_ORDER_RELEASE
+COL_ORDER_BLOCK_REASON = check_pi_status.COL_ORDER_BLOCK_REASON
+FIELD_GUIDE_ROWS = check_pi_status.FIELD_GUIDE_ROWS
 DEFAULT_AUTO_PI_STOP_DATE = check_pi_status.DEFAULT_AUTO_PI_STOP_DATE
 DEFAULT_CUTOFF_SHIP_DATE = check_pi_status.DEFAULT_CUTOFF_SHIP_DATE
 DEFAULT_DELIV_COL = check_pi_status.DEFAULT_DELIV_COL
@@ -39,7 +44,7 @@ export_report_bytes = check_pi_status.export_report_bytes
 inspect_excel_sheets = check_pi_status.inspect_excel_sheets
 
 st.set_page_config(
-    page_title="人工 PI 與 2027 調價判斷工具",
+    page_title="人工 PI（雙軌放行邏輯）與 2027 調價判斷工具",
     layout="wide",
 )
 
@@ -113,7 +118,7 @@ def format_date_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-st.title("人工 PI 與 2027 調價／報價效期判斷工具")
+st.title("人工 PI（雙軌放行邏輯）與 2027 調價／報價效期判斷工具")
 
 with st.sidebar:
     st.header("1. 停發自動 PI 規則")
@@ -122,7 +127,7 @@ with st.sidebar:
         "停止自動發送 PI 起始日（含當日）",
         value=date.fromisoformat(DEFAULT_AUTO_PI_STOP_DATE),
         disabled=not enable_stop_date,
-        help="Response Date < 此日期視為系統 Auto PI；此日期（含當日）起視為人工發送並可與紀錄表核銷。",
+        help="Response Date < 此日期且全單有交期視為系統 Auto PI；此日期（含當日）起改為人工發送並可與紀錄表核銷。",
     )
     auto_pi_stop_date = stop_date_val.isoformat() if enable_stop_date else None
 
@@ -159,11 +164,15 @@ with st.sidebar:
     sheet_name = st.text_input("指定 Backlog 工作表（留空自動偵測）", value="").strip()
 
 st.caption(
-    f"人工 PI 規則：全項有交期且 Response Date < {auto_pi_stop_date or '未啟用'} → 已發Auto PI；"
-    "上傳人工 PI 紀錄表可自動以 (SO, Item) 核銷已發送項次。｜ "
-    f"2027 調價規則：公告日 {effective_date_val.isoformat()}（MAT / MEU 統一）、"
+    f"同時提供「邏輯一：逐項放行（By Line Item，一般客戶）」與「邏輯二：整單齊發（直客全項齊發）」｜ "
+    f"停發自動 PI 起日：{auto_pi_stop_date or '未啟用'} ｜ "
+    f"2027 調價公告日：{effective_date_val.isoformat()}（MAT / MEU 統一）、"
     f"新價生效日 {new_price_date_val.isoformat()}、舊價交期 <= {cutoff_ship_date_val.isoformat()}、報價安全效期 >= {quote_safe_date_val.isoformat()}。"
 )
+
+with st.expander("雙軌發 PI 放行邏輯與報表核心欄位說明", expanded=False):
+    guide_df = pd.DataFrame(FIELD_GUIDE_ROWS, columns=["欄位名稱", "所屬邏輯 / 分類", "適用情境與判斷說明"])
+    st.dataframe(guide_df, width="stretch", hide_index=True)
 
 up_col1, up_col2 = st.columns(2)
 with up_col1:
@@ -218,7 +227,7 @@ if uploaded_file is None:
     st.stop()
 
 try:
-    with st.spinner("正在解析 Excel 並計算人工 PI 放行狀態與 2027 調價規則..."):
+    with st.spinner("正在解析 Excel 並計算雙軌人工 PI 放行狀態與 2027 調價規則..."):
         result, report_bytes = run_cached_analysis(
             file_bytes=uploaded_file.getvalue(),
             file_name=uploaded_file.name,
@@ -245,9 +254,9 @@ except Exception as exc:
 
 stats = result["stats"]
 order_summary: pd.DataFrame = result["order_summary"]
+line_item_todo_df: pd.DataFrame = result["line_item_todo_df"]
 unissued_orders: pd.DataFrame = result["unissued_orders"]
 manual_sent_orders: pd.DataFrame = result["manual_sent_orders"]
-unfixed_orders: pd.DataFrame = result["unfixed_orders"]
 price_action_df: pd.DataFrame = result["price_action_df"]
 detail_df: pd.DataFrame = result["detail_df"]
 
@@ -258,45 +267,73 @@ log_caption = (
 )
 st.caption(
     f"Backlog：{stats['source_file']}（{stats['sheet_name']}）{log_caption} ｜ "
-    f"已排除非訂單列：{stats['excluded_rows']} 筆"
+    f"有效訂單：{stats['total_orders']:,} 張（{stats['valid_line_items']:,} 筆 Line item） ｜ "
+    f"排除非訂單列：{stats['excluded_rows']} 筆"
 )
 
-st.subheader("人工 PI 放行結論總覽")
-c1, c2, c3, c4 = st.columns(4)
+st.subheader("邏輯一：逐項放行（By Line Item，一般客戶／經銷商適用）")
+l1, l2, l3, l4 = st.columns(4)
+l1.metric(
+    "逐項可發PI（Line item）",
+    f"{stats['item_can_send_count']:,} 筆",
+    f"涉及 {stats['item_can_send_orders']:,} 張訂單｜本項有交期且免改價",
+)
+l2.metric(
+    "逐項不可發PI（Line item）",
+    f"{stats['item_blocked_count']:,} 筆",
+    f"涉及 {stats['item_blocked_orders']:,} 張訂單｜本項缺交期或需改價",
+    delta_color="inverse",
+)
+l3.metric(
+    "逐項可發但整單被擋（差異）",
+    f"{stats['diff_can_send_items']:,} 筆",
+    f"涉及 {stats['diff_can_send_orders']:,} 張單｜一般客可先發、直客須等齊",
+    delta_color="off",
+)
+l4.metric(
+    "已核銷人工PI / Auto PI（明細）",
+    f"{stats['item_manual_sent_count'] + stats['item_auto_sent_count']:,} 筆",
+    f"人工 {stats['item_manual_sent_count']:,} 筆 / Auto {stats['item_auto_sent_count']:,} 筆",
+    delta_color="off",
+)
+
+st.subheader("邏輯二：整單齊發（直客全項齊發）與 2027 調價總覽")
+c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric(
-    "可發PI（立即放行）",
+    "整單可發PI（直客）",
     f"{stats['can_send_pi_orders']:,} 張",
-    "未發項交期已齊且全免改價",
+    "整單未發項全齊且免改價",
 )
 c2.metric(
-    "不可發PI（攔截待處理）",
+    "整單不可發PI（直客）",
     f"{stats['blocked_pi_orders']:,} 張",
     f"含 {stats['partial_manual_sent_orders']} 張部分已發人工PI",
     delta_color="inverse",
 )
 c3.metric(
-    "已發人工PI（已核銷）",
-    f"{stats['manual_sent_orders']:,} 張",
-    f"共 {stats['manual_sent_line_items']:,} 筆明細已核銷",
+    "整單已發（人工 / Auto）",
+    f"{stats['manual_sent_orders'] + stats['issued_orders']:,} 張",
+    f"人工全核銷 {stats['manual_sent_orders']} 張 / Auto {stats['issued_orders']} 張",
+    delta_color="off",
 )
 c4.metric(
-    "已發Auto PI（無須再發）",
-    f"{stats['issued_orders']:,} 張",
-    f"有效總訂單 {stats['total_orders']:,} 張（{stats['valid_line_items']:,} 筆）",
+    "2027 需改新價（無報價單）",
+    f"{stats['reprice_items']:,} 筆",
+    f"涉及 {stats['reprice_orders']} 張訂單",
+    delta_color="inverse",
 )
-
-st.subheader("2027 調價與報價效期總覽")
-p1, p2, p3, p4 = st.columns(4)
-p1.metric("需改新價（無報價單）", f"{stats['reprice_items']:,} 筆", f"涉及 {stats['reprice_orders']} 張訂單", delta_color="inverse")
-p2.metric("需延長效期 / 改新價（有報價單）", f"{stats['extend_quote_items']:,} 筆", f"涉及 {stats['extend_quote_orders']} 張訂單", delta_color="inverse")
-p3.metric("待回單 / 待查效期", f"{stats['pending_price_items']:,} 筆", f"涉及 {stats['pending_price_orders']} 張訂單", delta_color="off")
-p4.metric("已套用新價（免改）", f"{stats['applied_new_price_items']:,} 筆", f"Pricing Date >= {stats['new_price_date']}", delta_color="off")
+c5.metric(
+    "需延長效期 / 改新價（有報價單）",
+    f"{stats['extend_quote_items']:,} 筆",
+    f"涉及 {stats['extend_quote_orders']} 張單｜待確認 {stats['pending_price_items']} 筆",
+    delta_color="inverse",
+)
 
 action_col1, action_col2, action_col3 = st.columns([2, 2, 2])
 with action_col1:
     output_filename = f"{Path(uploaded_file.name).stem}_PI判斷結果.xlsx"
     st.download_button(
-        label="下載完整判斷報表（5 工作表 .xlsx）",
+        label="下載完整判斷報表（6 工作表 .xlsx）",
         data=report_bytes,
         file_name=output_filename,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -305,61 +342,103 @@ with action_col1:
     )
 
 with action_col2:
-    can_send_order_ids = (
-        unissued_orders.loc[unissued_orders["是否可發PI"] == RELEASE_CAN_SEND, order_col]
-        .astype(str)
-        .tolist()
-    )
-    with st.expander(f"複製「可發PI」訂單號（共 {len(can_send_order_ids)} 張）"):
-        if not can_send_order_ids:
-            st.write("目前無可立即放行發送之 PI 訂單。")
+    item_can_send_df = line_item_todo_df.loc[
+        line_item_todo_df[COL_ITEM_RELEASE] == RELEASE_CAN_SEND
+    ]
+    with st.expander(f"複製「逐項可發PI」清單（共 {len(item_can_send_df)} 筆 SO+Item）"):
+        if item_can_send_df.empty:
+            st.write("目前無「逐項可發PI」之項次。")
         else:
-            st.code("\n".join(can_send_order_ids), language="text")
+            lines = [
+                f"{r[order_col]}\t{r[item_col] if item_col in item_can_send_df.columns else ''}"
+                for _, r in item_can_send_df.iterrows()
+            ]
+            st.code("\n".join(lines), language="text")
 
 with action_col3:
-    price_action_order_ids = sorted(
-        order_summary.loc[
-            (order_summary["需改新價項數"] > 0) | (order_summary["需延長效期項數"] > 0),
-            order_col,
-        ]
+    order_can_send_ids = (
+        unissued_orders.loc[unissued_orders[COL_ORDER_RELEASE] == RELEASE_CAN_SEND, order_col]
         .astype(str)
-        .unique()
         .tolist()
     )
-    with st.expander(f"複製「需改價／延長效期」訂單號（共 {len(price_action_order_ids)} 張）"):
-        if not price_action_order_ids:
-            st.write("目前無需改新價或延長效期之訂單。")
+    with st.expander(f"複製「整單可發PI（直客）」訂單號（共 {len(order_can_send_ids)} 張）"):
+        if not order_can_send_ids:
+            st.write("目前無「整單可發PI」之訂單。")
         else:
-            st.code("\n".join(price_action_order_ids), language="text")
+            st.code("\n".join(order_can_send_ids), language="text")
 
 search_kw = st.text_input(
-    "搜尋訂單號 / 客戶名稱 / PO No. / 型號 / 備註",
+    "搜尋訂單號 / 客戶名稱 / PO No. / 型號 / 阻擋原因 / 備註",
     placeholder="輸入關鍵字即時篩選下方表格...",
 )
 
-tab_unissued, tab_manual_done, tab_price, tab_all, tab_trigger = st.tabs(
+tab_item_todo, tab_order_todo, tab_manual_done, tab_price, tab_all = st.tabs(
     [
-        f"待處理清單（可發 {stats['can_send_pi_orders']} / 不可發 {stats['blocked_pi_orders']}）",
+        f"邏輯一：逐項待發PI（可發 {stats['item_can_send_count']} / 不可發 {stats['item_blocked_count']}）",
+        f"邏輯二：整單待發PI（直客｜可發 {stats['can_send_pi_orders']} / 不可發 {stats['blocked_pi_orders']}）",
         f"已發人工PI 核銷清單 ({stats['manual_sent_orders']})",
         f"需改新價 / 延長效期 ({stats['reprice_items'] + stats['extend_quote_items']} 筆待辦 / {stats['pending_price_items']} 筆待確認)",
         f"全部訂單彙總 ({stats['total_orders']})",
-        f"未發PI 觸發明細 ({stats['missing_deliv_line_items'] + stats['after_stop_line_items']})",
     ]
 )
 
-with tab_unissued:
-    release_filter = st.radio(
-        "放行篩選（是否可發PI）",
-        options=["全部待處理", RELEASE_CAN_SEND, RELEASE_BLOCKED],
+with tab_item_todo:
+    item_filter = st.radio(
+        "逐項放行篩選（可否發PI_逐項）",
+        options=["全部待處理明細", RELEASE_CAN_SEND, RELEASE_BLOCKED, "僅看雙邏輯差異（逐項可發但整單被擋）"],
         horizontal=True,
     )
-    df_view = unissued_orders.copy()
-    if release_filter != "全部待處理":
-        df_view = df_view.loc[df_view["是否可發PI"] == release_filter]
+    df_view = line_item_todo_df.copy()
+    if item_filter == RELEASE_CAN_SEND:
+        df_view = df_view.loc[df_view[COL_ITEM_RELEASE] == RELEASE_CAN_SEND]
+    elif item_filter == RELEASE_BLOCKED:
+        df_view = df_view.loc[df_view[COL_ITEM_RELEASE] == RELEASE_BLOCKED]
+    elif item_filter == "僅看雙邏輯差異（逐項可發但整單被擋）":
+        df_view = df_view.loc[
+            (df_view[COL_ITEM_RELEASE] == RELEASE_CAN_SEND)
+            & (df_view[COL_ORDER_RELEASE] == RELEASE_BLOCKED)
+        ]
     df_view = filter_dataframe(
         df_view,
         search_kw,
-        [order_col, "是否可發PI", "不可發PI原因", "人工PI紀錄比對", "客戶名稱", "PO No.", "訂單調價處置", "風險備註"],
+        [
+            order_col,
+            item_col,
+            COL_ITEM_RELEASE,
+            COL_ITEM_BLOCK_REASON,
+            COL_ORDER_RELEASE,
+            COL_ORDER_BLOCK_REASON,
+            "Sold-to Name(F)",
+            "PO No.",
+            "Model",
+            "本項調價處置",
+        ],
+    )
+    st.dataframe(format_date_columns(df_view), width="stretch", hide_index=True)
+
+with tab_order_todo:
+    release_filter = st.radio(
+        "整單放行篩選（可否發PI_整單）",
+        options=["全部待處理訂單", RELEASE_CAN_SEND, RELEASE_BLOCKED],
+        horizontal=True,
+    )
+    df_view = unissued_orders.copy()
+    if release_filter != "全部待處理訂單":
+        df_view = df_view.loc[df_view[COL_ORDER_RELEASE] == release_filter]
+    df_view = filter_dataframe(
+        df_view,
+        search_kw,
+        [
+            order_col,
+            COL_ORDER_RELEASE,
+            COL_ORDER_BLOCK_REASON,
+            "逐項可發PI_Item",
+            "人工PI紀錄比對",
+            "客戶名稱",
+            "PO No.",
+            "訂單調價處置",
+            "風險備註",
+        ],
     )
     st.dataframe(format_date_columns(df_view), width="stretch", hide_index=True)
 
@@ -391,7 +470,17 @@ with tab_price:
     df_view = filter_dataframe(
         df_view,
         search_kw,
-        [order_col, "是否可發PI", "本項人工PI核銷", "Sold-to Name(F)", "PO No.", "Model", "CRM Quotation", "調價規則明細"],
+        [
+            order_col,
+            COL_ITEM_RELEASE,
+            COL_ORDER_RELEASE,
+            "本項人工PI核銷",
+            "Sold-to Name(F)",
+            "PO No.",
+            "Model",
+            "CRM Quotation",
+            "調價規則明細",
+        ],
     )
     if df_view.empty:
         st.info("目前無符合條件之明細。")
@@ -400,65 +489,26 @@ with tab_price:
 
 with tab_all:
     status_filter = st.radio(
-        "是否可發PI 篩選",
+        "整單狀態篩選（可否發PI_整單）",
         options=["全部", RELEASE_CAN_SEND, RELEASE_BLOCKED, RELEASE_MANUAL_SENT, RELEASE_ALREADY_SENT],
         horizontal=True,
     )
     df_view = order_summary.copy()
     if status_filter != "全部":
-        df_view = df_view.loc[df_view["是否可發PI"] == status_filter]
+        df_view = df_view.loc[df_view[COL_ORDER_RELEASE] == status_filter]
     df_view = filter_dataframe(
         df_view,
         search_kw,
-        [order_col, "是否可發PI", "不可發PI原因", "人工PI紀錄比對", "客戶名稱", "PO No.", "訂單調價處置", "風險備註"],
-    )
-    st.dataframe(format_date_columns(df_view), width="stretch", hide_index=True)
-
-with tab_trigger:
-    trigger_filter = st.radio(
-        "明細類型篩選",
-        options=["僅看尚未發送項", "全部觸發項", "僅看缺交期項", "僅看停發日起回覆項"],
-        horizontal=True,
-    )
-    if trigger_filter == "僅看尚未發送項":
-        trigger_df = detail_df.loc[
-            (detail_df["是否可發PI"].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED]))
-            & (detail_df["本項人工PI核銷"] != "已發人工PI")
-        ].copy()
-    elif trigger_filter == "僅看缺交期項":
-        trigger_df = detail_df.loc[detail_df["本項有無交期"] == "無交期"].copy()
-    elif trigger_filter == "僅看停發日起回覆項":
-        trigger_df = detail_df.loc[detail_df["本項是否停發日起回覆"] == "是"].copy()
-    else:
-        trigger_df = detail_df.loc[
-            (detail_df["本項有無交期"] == "無交期") | (detail_df["本項是否停發日起回覆"] == "是")
-        ].copy()
-
-    preferred_cols = [
-        c
-        for c in [
+        [
             order_col,
-            item_col,
-            "是否可發PI",
-            "不可發PI原因",
-            "本項人工PI核銷",
-            "人工PI發送日期",
-            "Sold-to Name(F)",
+            COL_ORDER_RELEASE,
+            COL_ORDER_BLOCK_REASON,
+            "逐項可發PI_Item",
+            "人工PI紀錄比對",
+            "客戶名稱",
             "PO No.",
-            "Model",
-            "Order Quantity",
-            "Net value",
-            "Curr.",
-            deliv_col,
-            resp_col,
-            "PI判斷分類",
-            "本項調價處置",
-        ]
-        if c in trigger_df.columns
-    ]
-    df_view = filter_dataframe(
-        trigger_df[preferred_cols],
-        search_kw,
-        [order_col, "是否可發PI", "本項人工PI核銷", "Sold-to Name(F)", "PO No.", "Model", "本項調價處置"],
+            "訂單調價處置",
+            "風險備註",
+        ],
     )
     st.dataframe(format_date_columns(df_view), width="stretch", hide_index=True)

@@ -139,11 +139,61 @@
       color: var(--danger-text);
       font-size: 13px;
     }
+    .kpi-section-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--primary);
+      margin: 12px 0 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .kpi-section-title .tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #e8f1f9;
+      color: var(--primary);
+    }
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
       gap: 12px;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
+    }
+    .guide-box {
+      background: #f8fafd;
+      border: 1px solid #c9d8e8;
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 13px;
+    }
+    .guide-box summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: var(--primary);
+      user-select: none;
+    }
+    .guide-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 12px;
+      background: #fff;
+    }
+    .guide-table th, .guide-table td {
+      border: 1px solid var(--border);
+      padding: 6px 8px;
+      text-align: left;
+      vertical-align: top;
+      white-space: normal;
+    }
+    .guide-table th {
+      background: #eef4fa;
+      color: var(--primary);
+      font-weight: 700;
     }
     .kpi-card {
       background: var(--card);
@@ -263,8 +313,8 @@
   <div class="container">
     <header>
       <div>
-        <h1>人工 PI 核銷與 2027 調價／報價效期判斷工具</h1>
-        <p>支援雙檔離線比對：11/30 前視為 Auto PI；12/1 起自動比對 SharePoint 人工 PI 紀錄表核銷，並同步檢查 2027 改新價與報價效期延長</p>
+        <h1>人工 PI 核銷（雙軌放行邏輯）與 2027 調價／報價效期判斷工具</h1>
+        <p>同時提供「邏輯一：逐項放行（By Line Item，一般客戶）」與「邏輯二：整單齊發（直客全項齊發）」，並自動核銷人工 PI 紀錄表與檢查 2027 調價規則</p>
       </div>
       <div class="badge-offline">本機離線雙檔運算・資料不上傳雲端</div>
     </header>
@@ -348,26 +398,102 @@
     <section id="resultSection" class="hidden">
       <div id="metaStrip" class="meta-strip"></div>
 
+      <details class="guide-box">
+        <summary>雙軌發 PI 放行邏輯與欄位說明（點擊展開／收合）</summary>
+        <table class="guide-table">
+          <thead>
+            <tr>
+              <th style="width: 22%;">欄位名稱</th>
+              <th style="width: 24%;">所屬邏輯 / 分類</th>
+              <th>適用情境與判斷說明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>可否發PI_逐項(By Line Item)</strong></td>
+              <td>邏輯一｜逐項放行（一般客戶）</td>
+              <td>一般客戶／經銷商適用。僅看本筆 Line item 自身狀態：本項未發過 PI、有確認交期且免改價即判定「可發PI」，不受同訂單其他項次缺交期或需改價影響。</td>
+            </tr>
+            <tr>
+              <td><strong>不可發PI原因_逐項</strong></td>
+              <td>邏輯一｜逐項放行（一般客戶）</td>
+              <td>列出本筆 Line item 無法發 PI 的具體原因（本項缺交期／本項需改新價／本項需延長報價效期／本項待查報價效期）。</td>
+            </tr>
+            <tr>
+              <td><strong>可否發PI_整單(直客全項齊發)</strong></td>
+              <td>邏輯二｜整單齊發（直客）</td>
+              <td>直客適用。須待整張訂單所有尚未發送的項次全部有確認交期且全數免改價，才判定「可發PI」；任一未發項缺交期或需改價即判定「不可發PI」。</td>
+            </tr>
+            <tr>
+              <td><strong>不可發PI原因_整單</strong></td>
+              <td>邏輯二｜整單齊發（直客）</td>
+              <td>彙總整張訂單尚未發送項次的阻擋原因與項數（例如：整單缺交期 1 項；整單需改新價 1 項）。</td>
+            </tr>
+            <tr>
+              <td><strong>逐項可發PI項數 / 逐項可發PI_Item</strong></td>
+              <td>訂單彙總輔助欄</td>
+              <td>顯示該訂單目前符合「邏輯一（逐項）」可發 PI 的項數與 Item 編號。即使整單為「不可發PI」，一般客戶仍可依此欄先發該些項次。</td>
+            </tr>
+            <tr>
+              <td><strong>本項人工PI核銷 / 人工PI發送日期</strong></td>
+              <td>紀錄表核銷欄</td>
+              <td>比對人工 PI 紀錄表（SO + Item No.）之結果：Auto PI、已發人工PI、尚未發送；已發者自動排除，避免重複發送。</td>
+            </tr>
+            <tr>
+              <td><strong>本項調價處置 / 訂單調價處置</strong></td>
+              <td>2027 價格調漲判斷</td>
+              <td>前者為單筆 Line item 調價處置，後者為整張訂單最優先之調價處置（需改新價／需延長報價效期 / 改新價／待回單 / 待查效期／免改價）。</td>
+            </tr>
+          </tbody>
+        </table>
+      </details>
+
+      <div class="kpi-section-title">
+        <span>邏輯一：逐項放行（By Line Item）</span>
+        <span class="tag">一般客戶／經銷商適用｜只看本項交期與價格</span>
+      </div>
       <div class="kpi-grid">
         <div class="kpi-card kpi-cansend">
-          <div class="label">可發PI（立即放行）</div>
-          <div id="kpiCanSend" class="value">0</div>
-          <div id="kpiCanSendSub" class="sub">未發項交期已齊且全免改價</div>
+          <div class="label">逐項可發PI（Line item 數）</div>
+          <div id="kpiItemCanSend" class="value">0</div>
+          <div id="kpiItemCanSendSub" class="sub">涉及 0 張訂單</div>
         </div>
         <div class="kpi-card kpi-unissued">
-          <div class="label">不可發PI（攔截待處理）</div>
+          <div class="label">逐項不可發PI（Line item 數）</div>
+          <div id="kpiItemBlocked" class="value">0</div>
+          <div id="kpiItemBlockedSub" class="sub">涉及 0 張訂單</div>
+        </div>
+        <div class="kpi-card kpi-warn">
+          <div class="label">逐項可發但整單被擋（差異）</div>
+          <div id="kpiDiffItems" class="value">0</div>
+          <div id="kpiDiffItemsSub" class="sub">一般客戶可先發｜直客須等整單齊</div>
+        </div>
+        <div class="kpi-card kpi-issued">
+          <div class="label">已核銷人工PI / Auto PI（明細）</div>
+          <div id="kpiItemDone" class="value">0</div>
+          <div id="kpiItemDoneSub" class="sub">人工 0 筆 / Auto 0 筆</div>
+        </div>
+      </div>
+
+      <div class="kpi-section-title">
+        <span>邏輯二：整單齊發（直客全項齊發）與 2027 調價</span>
+        <span class="tag">直客適用｜須整單所有未發項次全齊且免改價</span>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-card kpi-cansend">
+          <div class="label">整單可發PI（直客｜訂單數）</div>
+          <div id="kpiCanSend" class="value">0</div>
+          <div id="kpiCanSendSub" class="sub">整單未發項全齊且免改價</div>
+        </div>
+        <div class="kpi-card kpi-unissued">
+          <div class="label">整單不可發PI（直客｜訂單數）</div>
           <div id="kpiBlocked" class="value">0</div>
-          <div id="kpiBlockedSub" class="sub">缺交期或含改價／延長效期項</div>
+          <div id="kpiBlockedSub" class="sub">整單任一未發項缺交期或需改價</div>
         </div>
         <div class="kpi-card kpi-issued">
-          <div class="label">已發人工PI（已核銷）</div>
-          <div id="kpiManualSent" class="value">0</div>
-          <div id="kpiManualSentSub" class="sub">紀錄表全項核銷</div>
-        </div>
-        <div class="kpi-card kpi-issued">
-          <div class="label">已發Auto PI（無須再發）</div>
-          <div id="kpiIssued" class="value">0</div>
-          <div id="kpiIssuedSub" class="sub">11/30 前全有交期</div>
+          <div class="label">整單已核銷 / Auto PI（訂單數）</div>
+          <div id="kpiOrderDone" class="value">0</div>
+          <div id="kpiOrderDoneSub" class="sub">人工 0 張 / Auto 0 張</div>
         </div>
         <div class="kpi-card kpi-unissued">
           <div class="label">2027 需改新價（無報價單）</div>
@@ -384,17 +510,18 @@
       <section class="panel">
         <div class="toolbar">
           <div class="tabs">
-            <button class="tab active" data-tab="canSend">可發PI 清單</button>
-            <button class="tab" data-tab="blocked">不可發PI 清單</button>
-            <button class="tab" data-tab="manualSent">已發人工PI（核銷）</button>
+            <button class="tab active" data-tab="itemCanSend">逐項可發PI (By Line Item)</button>
+            <button class="tab" data-tab="itemBlocked">逐項不可發PI (By Line Item)</button>
+            <button class="tab" data-tab="orderTodo">整單待發PI (直客整單)</button>
+            <button class="tab" data-tab="manualSent">已發人工PI (核銷)</button>
             <button class="tab" data-tab="priceAction">需改新價 / 延長效期</button>
             <button class="tab" data-tab="all">全部訂單彙總</button>
-            <button class="tab" data-tab="missingItems">尚未發送明細</button>
           </div>
           <div class="actions">
             <input id="searchInput" class="search-input" type="text" placeholder="搜尋訂單號 / 客戶 / PO No." />
-            <button id="copyCanSendBtn" class="btn btn-secondary">複製「可發PI」訂單號</button>
-            <button id="exportXlsxBtn" class="btn btn-primary">下載 Excel 判斷報表 (.xlsx)</button>
+            <button id="copyItemCanSendBtn" class="btn btn-secondary">複製「逐項可發PI」(SO+Item)</button>
+            <button id="copyOrderCanSendBtn" class="btn btn-secondary">複製「整單可發PI」訂單號</button>
+            <button id="exportXlsxBtn" class="btn btn-primary">下載 Excel 報表 (6 工作表 .xlsx)</button>
           </div>
         </div>
         <div class="table-wrap">
@@ -747,6 +874,22 @@
     const RELEASE_BLOCKED = "不可發PI";
     const RELEASE_MANUAL_SENT = "已發人工PI（無須再發）";
     const RELEASE_ALREADY_SENT = "已發Auto PI（無須再發）";
+
+    const COL_ITEM_RELEASE = "可否發PI_逐項(By Line Item)";
+    const COL_ITEM_BLOCK_REASON = "不可發PI原因_逐項";
+    const COL_ORDER_RELEASE = "可否發PI_整單(直客全項齊發)";
+    const COL_ORDER_BLOCK_REASON = "不可發PI原因_整單";
+
+    const FIELD_GUIDE_ROWS = [
+      [COL_ITEM_RELEASE, "邏輯一｜逐項放行（By Line Item）", "一般客戶／經銷商適用。僅看本筆 Line item 自身狀態：本項未發過 PI、本項有確認交期且免改價即判定「可發PI」，不受同訂單其他項次缺交期或需改價影響。"],
+      [COL_ITEM_BLOCK_REASON, "邏輯一｜逐項放行（By Line Item）", "列出本筆 Line item 無法發 PI 的具體原因（本項缺交期／本項需改新價／本項需延長報價效期／本項待查報價效期）。"],
+      [COL_ORDER_RELEASE, "邏輯二｜整單齊發（直客全項齊發）", "直客適用。須待整張訂單所有尚未發送的項次全部有確認交期且全數免改價，才判定「可發PI」；只要同單有任一未發項缺交期或需改價即判定「不可發PI」。"],
+      [COL_ORDER_BLOCK_REASON, "邏輯二｜整單齊發（直客全項齊發）", "彙總整張訂單中尚未發送項次的阻擋原因與項數（例如：整單缺交期 1 項；整單需改新價 1 項）。"],
+      ["逐項可發PI項數 / 逐項可發PI_Item", "訂單彙總輔助欄", "顯示該張訂單目前符合「邏輯一（逐項）」可發 PI 的項數與對應 Item 編號。即使整單為「不可發PI」，一般客戶仍可依此欄位先發該些項次。"],
+      ["本項人工PI核銷 / 人工PI發送日期", "紀錄表核銷欄", "比對人工 PI 已發送紀錄表（以 SO + Item No. 比對）之結果：Auto PI、已發人工PI、尚未發送；已發者自動排除，避免重複發送。"],
+      ["本項調價處置 / 訂單調價處置", "2027 價格調漲判斷", "前者為單一 Line item 之調價處置，後者為整張訂單最優先之調價處置（需改新價／需延長報價效期 / 改新價／待回單 / 待查效期／免改價）。"],
+      ["整張訂單PI狀態", "訂單進度總覽", "區分：已發Auto PI（停發日前全有交期）、已發人工PI（紀錄表全項核銷）、未發PI（部分已發人工PI）、未發PI。"],
+    ];
 
     const MANUAL_ORDER_CANDIDATES = [
       "sales doc.", "sales doc", "sales order", "sales order no.", "sales order no",
@@ -1132,6 +1275,38 @@
         else if (appliedNewCnt > 0) orderPriceAction = ACTION_APPLIED_NEW;
         else orderPriceAction = ACTION_KEEP_OLD;
 
+        // 邏輯一：逐項放行判斷（By Line Item，一般客戶適用，只看本項自己）
+        let itemCanSendCnt = 0;
+        let itemBlockedCnt = 0;
+        const itemCanSendIds = [];
+        for (const item of group) {
+          if (isAutoPi) {
+            item.itemCanSendPi = RELEASE_ALREADY_SENT;
+            item.itemBlockReason = "";
+          } else if (hasManualLog && item.manualLogged) {
+            item.itemCanSendPi = RELEASE_MANUAL_SENT;
+            item.itemBlockReason = "";
+          } else {
+            const itReasons = [];
+            if (!item.hasDeliv) itReasons.push("本項缺交期");
+            if (item.priceAction === ACTION_REPRICE) itReasons.push("本項需改新價");
+            else if (item.priceAction === ACTION_EXTEND_OR_REPRICE) itReasons.push("本項需延長報價效期");
+            else if (item.priceAction === ACTION_PENDING && item.hasDeliv) itReasons.push("本項待查報價效期");
+
+            if (itReasons.length > 0) {
+              item.itemCanSendPi = RELEASE_BLOCKED;
+              item.itemBlockReason = itReasons.join("；");
+              itemBlockedCnt++;
+            } else {
+              item.itemCanSendPi = RELEASE_CAN_SEND;
+              item.itemBlockReason = "";
+              itemCanSendCnt++;
+              if (item.itemId) itemCanSendIds.push(item.itemId);
+            }
+          }
+        }
+
+        // 邏輯二：整單齊發判斷（直客適用：須整張單所有未發項次均齊交期且免改價）
         let piStatus;
         let detailStatus;
         let manualMatchStatus;
@@ -1167,10 +1342,10 @@
           else detailStatus = "停發日起回覆(全有交期)";
 
           const blockReasons = [];
-          if (tWithoutDeliv > 0) blockReasons.push(`缺交期 ${tWithoutDeliv} 項`);
-          if (tReprice > 0) blockReasons.push(`需改新價 ${tReprice} 項`);
-          if (tExtend > 0) blockReasons.push(`需延長報價效期 ${tExtend} 項`);
-          if (tPending > 0 && tWithoutDeliv === 0) blockReasons.push(`待查報價效期 ${tPending} 項`);
+          if (tWithoutDeliv > 0) blockReasons.push(`整單缺交期 ${tWithoutDeliv} 項`);
+          if (tReprice > 0) blockReasons.push(`整單需改新價 ${tReprice} 項`);
+          if (tExtend > 0) blockReasons.push(`整單需延長報價效期 ${tExtend} 項`);
+          if (tPending > 0 && tWithoutDeliv === 0) blockReasons.push(`整單待查報價效期 ${tPending} 項`);
 
           if (blockReasons.length > 0) {
             canSendPi = RELEASE_BLOCKED;
@@ -1198,6 +1373,9 @@
           orderId,
           canSendPi,
           blockReason,
+          itemCanSendCnt,
+          itemBlockedCnt,
+          itemCanSendIds: sortItemIds(itemCanSendIds).join(", "),
           piStatus,
           manualMatchStatus,
           latestManualSentDate,
@@ -1232,7 +1410,11 @@
       const releaseRank = { [RELEASE_CAN_SEND]: 0, [RELEASE_BLOCKED]: 1, [RELEASE_MANUAL_SENT]: 2, [RELEASE_ALREADY_SENT]: 3 };
       const detailRank = { "停發日起回覆(全有交期)": 0, "部分有交期": 1, "全部無交期": 2, "已發人工PI（紀錄表全項核銷）": 3, "全部有交期(Auto PI)": 4 };
       orderSummary.sort(
-        (a, b) => (releaseRank[a.canSendPi] - releaseRank[b.canSendPi]) || (detailRank[a.detailStatus] - detailRank[b.detailStatus]) || a.orderId.localeCompare(b.orderId)
+        (a, b) =>
+          (releaseRank[a.canSendPi] - releaseRank[b.canSendPi]) ||
+          ((a.itemCanSendCnt === 0 ? 1 : 0) - (b.itemCanSendCnt === 0 ? 1 : 0)) ||
+          (detailRank[a.detailStatus] - detailRank[b.detailStatus]) ||
+          a.orderId.localeCompare(b.orderId)
       );
 
       const orderLookup = new Map(orderSummary.map((o) => [o.orderId, o]));
@@ -1246,12 +1428,14 @@
         }
         return {
           ...rec.raw,
+          "區域(RBU)": rec.rbu,
+          "是否專案報價": rec.hasQuote ? "有報價單" : "無報價單",
           "本項調價處置": rec.priceAction,
           "調價規則明細": rec.priceDesc,
-          "是否專案報價": rec.hasQuote ? "有報價單" : "無報價單",
-          "區域(RBU)": rec.rbu,
-          "是否可發PI": o.canSendPi,
-          "不可發PI原因": o.blockReason,
+          [COL_ITEM_RELEASE]: rec.itemCanSendPi,
+          [COL_ITEM_BLOCK_REASON]: rec.itemBlockReason,
+          [COL_ORDER_RELEASE]: o.canSendPi,
+          [COL_ORDER_BLOCK_REASON]: o.blockReason,
           "整張訂單PI狀態": o.piStatus,
           "人工PI紀錄比對": o.manualMatchStatus,
           "PI判斷分類": o.detailStatus,
@@ -1267,6 +1451,29 @@
           "Fix鎖定狀態": rec.hasFix ? "已鎖定(X)" : (rec.hasDeliv ? "有交期但未鎖定" : "無交期"),
         };
       });
+
+      const compareItemId = (aVal, bVal) => {
+        const aStr = String(aVal ?? "").trim();
+        const bStr = String(bVal ?? "").trim();
+        const aNum = Number(aStr);
+        const bNum = Number(bStr);
+        const aOk = aStr !== "" && !isNaN(aNum);
+        const bOk = bStr !== "" && !isNaN(bNum);
+        if (aOk && bOk && aNum !== bNum) return aNum - bNum;
+        if (aOk !== bOk) return aOk ? -1 : 1;
+        return aStr.localeCompare(bStr);
+      };
+
+      const itemReleaseRank = { [RELEASE_CAN_SEND]: 0, [RELEASE_BLOCKED]: 1 };
+      const lineItemTodoRows = detailRows
+        .filter((r) => r[COL_ITEM_RELEASE] === RELEASE_CAN_SEND || r[COL_ITEM_RELEASE] === RELEASE_BLOCKED)
+        .sort((a, b) =>
+          (itemReleaseRank[a[COL_ITEM_RELEASE]] - itemReleaseRank[b[COL_ITEM_RELEASE]]) ||
+          String(a[cfg.orderCol]).localeCompare(String(b[cfg.orderCol])) ||
+          compareItemId(a[cfg.itemCol], b[cfg.itemCol])
+        );
+      const itemCanSendRows = lineItemTodoRows.filter((r) => r[COL_ITEM_RELEASE] === RELEASE_CAN_SEND);
+      const itemBlockedRows = lineItemTodoRows.filter((r) => r[COL_ITEM_RELEASE] === RELEASE_BLOCKED);
 
       const actionRank = {
         [ACTION_REPRICE]: 0,
@@ -1284,9 +1491,10 @@
       const blockedOrders = orderSummary.filter((o) => o.canSendPi === RELEASE_BLOCKED);
       const manualSentOrders = orderSummary.filter((o) => o.canSendPi === RELEASE_MANUAL_SENT);
       const unfixedOrders = orderSummary.filter((o) => o.unfixedCnt > 0);
-      const pendingSendItems = detailRows.filter(
-        (r) => (r["是否可發PI"] === RELEASE_CAN_SEND || r["是否可發PI"] === RELEASE_BLOCKED) && r["本項人工PI核銷"] !== "已發人工PI"
+      const diffRows = detailRows.filter(
+        (r) => r[COL_ITEM_RELEASE] === RELEASE_CAN_SEND && r[COL_ORDER_RELEASE] === RELEASE_BLOCKED
       );
+      const diffOrderSet = new Set(diffRows.map((r) => cleanId(r[cfg.orderCol])));
 
       const stats = {
         sheetName,
@@ -1303,15 +1511,26 @@
         excludedRows,
         validLineItems: detailRows.length,
         totalOrders: orderSummary.length,
+        // 邏輯一：逐項放行（By Line Item）
+        itemCanSendCount: itemCanSendRows.length,
+        itemCanSendOrders: orderSummary.filter((o) => o.itemCanSendCnt > 0).length,
+        itemBlockedCount: itemBlockedRows.length,
+        itemBlockedOrders: orderSummary.filter((o) => o.itemBlockedCnt > 0).length,
+        itemTodoCount: lineItemTodoRows.length,
+        itemManualSentCount: detailRows.filter((r) => r[COL_ITEM_RELEASE] === RELEASE_MANUAL_SENT).length,
+        itemAutoSentCount: detailRows.filter((r) => r[COL_ITEM_RELEASE] === RELEASE_ALREADY_SENT).length,
+        diffCanSendItems: diffRows.length,
+        diffCanSendOrders: diffOrderSet.size,
+        // 邏輯二：整單齊發（直客全項齊發）
         canSendPiOrders: canSendOrders.length,
         blockedPiOrders: blockedOrders.length,
         manualSentOrders: manualSentOrders.length,
         partialManualSentOrders: orderSummary.filter((o) => o.piStatus === "未發PI（部分已發人工PI）").length,
         issuedOrders: orderSummary.filter((o) => o.canSendPi === RELEASE_ALREADY_SENT).length,
         unissuedOrders: unissuedOrders.length,
-        issuedLineItems: detailRows.filter((r) => r["是否可發PI"] === RELEASE_ALREADY_SENT).length,
+        issuedLineItems: detailRows.filter((r) => r[COL_ORDER_RELEASE] === RELEASE_ALREADY_SENT).length,
         manualSentLineItems: detailRows.filter((r) => r["本項人工PI核銷"] === "已發人工PI").length,
-        unissuedLineItems: detailRows.filter((r) => r["是否可發PI"] === RELEASE_CAN_SEND || r["是否可發PI"] === RELEASE_BLOCKED).length,
+        unissuedLineItems: detailRows.filter((r) => r[COL_ORDER_RELEASE] === RELEASE_CAN_SEND || r[COL_ORDER_RELEASE] === RELEASE_BLOCKED).length,
         missingDelivLineItems: detailRows.filter((r) => r["本項有無交期"] === "無交期").length,
         afterStopLineItems: detailRows.filter((r) => r["本項是否停發日起回覆"] === "是").length,
         unfixedOrders: unfixedOrders.length,
@@ -1330,22 +1549,25 @@
         stats,
         headers,
         orderCol: cfg.orderCol,
+        itemCol: cfg.itemCol,
         delivCol: cfg.delivCol,
         respCol,
         orderSummary,
+        lineItemTodoRows,
+        itemCanSendRows,
+        itemBlockedRows,
         unissuedOrders,
         canSendOrders,
         blockedOrders,
         manualSentOrders,
         unfixedOrders,
         priceActionRows,
-        pendingSendItems,
         detailRows,
       };
     }
 
     // =========================================================================
-    // 4. 標準 5 工作表 .xlsx 匯出引擎
+    // 4. 標準 6 工作表 .xlsx 匯出引擎（雙軌邏輯＋欄位說明）
     // =========================================================================
     function xmlEscape(val) {
       return String(val ?? "")
@@ -1358,7 +1580,8 @@
     }
 
     function buildWorksheetXml(columns, rows, options = {}) {
-      const { statusColIdx = -1, addAutoFilter = true } = options;
+      const { statusColIdxs = [], addAutoFilter = true } = options;
+      const hlSet = new Set(statusColIdxs);
       const lines = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
@@ -1382,9 +1605,9 @@
           if (val === null || val === undefined || val === "") continue;
           const ref = `${indexToColLetters(c)}${rowNum}`;
           let style = 0;
-          if (c === statusColIdx) {
-            if (val === "未發PI" || val === RELEASE_BLOCKED) style = 2;
-            else if (val === RELEASE_ALREADY_SENT || val === RELEASE_MANUAL_SENT) style = 3;
+          if (hlSet.has(c)) {
+            if (val === "未發PI" || val === "未發PI（部分已發人工PI）" || val === RELEASE_BLOCKED || val === ACTION_REPRICE) style = 2;
+            else if (val === RELEASE_ALREADY_SENT || val === RELEASE_MANUAL_SENT || val === ACTION_APPLIED_NEW || val === ACTION_KEEP_OLD) style = 3;
             else if (val === RELEASE_CAN_SEND) style = 4;
           }
           if (typeof val === "number" && isFinite(val)) {
@@ -1413,21 +1636,42 @@
         ["檔案資訊", "來源 Backlog 檔", sourceFileName, `工作表：${s.sheetName}（排除非訂單列 ${s.excludedRows} 筆）`],
         ["檔案資訊", "人工PI 紀錄表", s.manualLogFile || "未上傳", s.manualLogFile ? `工作表：${s.manualLogSheet}，${s.manualLogEntries} 筆` : "僅依停發日規則判斷"],
         ["規則參數", "停發自動PI / 價格公告日", `${s.autoPiStopDate || "未啟用"} / ${s.effectiveDate}`, `新價生效 ${s.newPriceDate} / 舊價交期 <= ${s.cutoffShipDate} / 報價安全效期 >= ${s.quoteSafeDate}`],
-        ["PI放行結論", "可發PI（立即放行）", s.canSendPiOrders, "未發項交期已齊且全免改價"],
-        ["PI放行結論", "不可發PI（攔截待處理）", s.blockedPiOrders, "未發項尚缺交期或含改價／延長效期項"],
-        ["PI放行結論", "已發人工PI（無須再發）", s.manualSentOrders, `紀錄表全項核銷（共 ${s.manualSentLineItems} 筆明細已登記；另 ${s.partialManualSentOrders} 張部分已發）`],
-        ["PI放行結論", "已發Auto PI（無須再發）", s.issuedOrders, "停發日前全有交期（系統自動發送）"],
-        ["人工PI｜訂單", "有效訂單總數", s.totalOrders, `共 ${s.validLineItems} 筆 Line item`],
+        ["邏輯一｜逐項放行(一般客戶)", "逐項可發PI（Line item 數）", s.itemCanSendCount, `涉及 ${s.itemCanSendOrders} 張訂單｜本項未發、有交期且免改價（不受同單其他項缺交期影響）`],
+        ["邏輯一｜逐項放行(一般客戶)", "逐項不可發PI（Line item 數）", s.itemBlockedCount, `涉及 ${s.itemBlockedOrders} 張訂單｜本項缺交期，或本項需改新價／延長效期／待查效期`],
+        ["邏輯一｜逐項放行(一般客戶)", "逐項可發但整單被擋（差異筆數）", s.diffCanSendItems, `涉及 ${s.diffCanSendOrders} 張訂單｜一般客戶可先發這些項次；直客須等整單其餘項次齊發`],
+        ["邏輯一｜逐項放行(一般客戶)", "已發人工PI（Line item 數）", s.itemManualSentCount, "紀錄表已核銷項次（無須再發）"],
+        ["邏輯一｜逐項放行(一般客戶)", "已發Auto PI（Line item 數）", s.itemAutoSentCount, "停發日前整張單全有交期（系統自動發送，無須再發）"],
+        ["邏輯二｜整單齊發(直客)", "整單可發PI（訂單張數）", s.canSendPiOrders, "尚有未發項次、且整張單所有未發項次皆有交期並全免改價"],
+        ["邏輯二｜整單齊發(直客)", "整單不可發PI（訂單張數）", s.blockedPiOrders, "整張單任一未發項次缺交期，或含需改新價／延長報價效期"],
+        ["邏輯二｜整單齊發(直客)", "整單已發人工PI（訂單張數）", s.manualSentOrders, `紀錄表全項核銷（另 ${s.partialManualSentOrders} 張為部分已發人工PI）`],
+        ["邏輯二｜整單齊發(直客)", "整單已發Auto PI（訂單張數）", s.issuedOrders, "停發日前全部有交期（系統自動發送）"],
+        ["整體規模", "有效訂單總數 / 明細筆數", s.totalOrders, `共 ${s.validLineItems} 筆 Line item（逐項待處理 ${s.itemTodoCount} 筆 / 整單待處理 ${s.unissuedOrders} 張）`],
         ["2027調價｜明細", "需改新價（無報價單）", s.repriceItems, `涉及 ${s.repriceOrders} 張訂單｜Pricing Date < ${s.newPriceDate}`],
         ["2027調價｜明細", "需延長報價效期 / 改新價（有報價單）", s.extendQuoteItems, `涉及 ${s.extendQuoteOrders} 張訂單｜效期 < ${s.quoteSafeDate} 且交期 > ${s.cutoffShipDate}`],
         ["2027調價｜明細", "待回單 / 待查效期", s.pendingPriceItems, `涉及 ${s.pendingPriceOrders} 張訂單`],
         ["2027調價｜明細", "免改價（已套用新價）", s.appliedNewPriceItems, `Pricing Date >= ${s.newPriceDate}`],
         ["2027調價｜明細", "免改價（維持舊價 / 報價價）", s.keepOldPriceItems, "符合舊價規則或報價效期 >= 安全效期日"],
         ["風險複核", "Fix 未鎖定訂單數", s.unfixedOrders, `共 ${s.unfixedLineItems} 筆有交期但 Fix 空白`],
+        ["", "", "", ""],
+        ["雙放行邏輯與核心欄位說明", "欄位名稱", "所屬邏輯 / 分類", "適用情境與判斷說明"],
+        ...FIELD_GUIDE_ROWS.map(([col, cat, desc]) => ["欄位說明", col, cat, desc]),
       ];
 
+      const detailKeySet = new Set(analysis.detailRows.length > 0 ? Object.keys(analysis.detailRows[0]) : analysis.headers);
+      const lineItemTodoCols = [
+        COL_ITEM_RELEASE, COL_ITEM_BLOCK_REASON, COL_ORDER_RELEASE, COL_ORDER_BLOCK_REASON,
+        "本項人工PI核銷", "人工PI發送日期", "本項調價處置", "調價規則明細", "整張訂單PI狀態", "區域(RBU)",
+        analysis.orderCol, analysis.itemCol, "Sold-to Name(F)", "PO No.", "Model",
+        "Order Quantity", "Net value", "Curr.", "本項有無交期", analysis.delivCol, analysis.respCol,
+        "Fix鎖定狀態", "是否專案報價", "CRM Quotation", "Quotation Valid to",
+        "Header create date", "Pricing Date", "Need by date",
+      ].filter((c) => detailKeySet.has(c));
+      const lineItemTodoMatrix = analysis.lineItemTodoRows.map((r) => lineItemTodoCols.map((col) => r[col] ?? ""));
+
       const orderCols = [
-        analysis.orderCol, "是否可發PI", "不可發PI原因", "整張訂單PI狀態", "人工PI紀錄比對", "最新人工PI發送日",
+        analysis.orderCol, COL_ORDER_RELEASE, COL_ORDER_BLOCK_REASON,
+        "逐項可發PI項數", "逐項不可發PI項數", "逐項可發PI_Item",
+        "整張訂單PI狀態", "人工PI紀錄比對", "最新人工PI發送日",
         "PI判斷分類", "訂單調價處置", "區域(RBU)", "客戶名稱", "PO No.", "訂單建立日", "最新回覆日",
         "訂單總項數", "有交期項數", "缺交期項數", "停發日起回覆項數", "人工PI已發項數", "人工PI未發項數",
         "需改新價項數", "需延長效期項數", "待回單/查效期項數", "已套用新價項數",
@@ -1435,7 +1679,9 @@
         "訂單總金額", "幣別", "Fix未鎖定項數", "風險備註",
       ];
       const mapOrderRow = (o) => [
-        o.orderId, o.canSendPi, o.blockReason, o.piStatus, o.manualMatchStatus, o.latestManualSentDate,
+        o.orderId, o.canSendPi, o.blockReason,
+        o.itemCanSendCnt, o.itemBlockedCnt, o.itemCanSendIds,
+        o.piStatus, o.manualMatchStatus, o.latestManualSentDate,
         o.detailStatus, o.orderPriceAction, o.rbu, o.soldTo, o.poNo, o.headerCreate, o.maxResp,
         o.totalItems, o.withDeliv, o.withoutDeliv, o.afterStopCnt, o.manualLoggedCnt, o.manualUnloggedCnt,
         o.repriceCnt, o.extendCnt, o.pendingPriceCnt, o.appliedNewCnt,
@@ -1444,17 +1690,20 @@
       ];
 
       const priceActionCols = [
-        "是否可發PI", "不可發PI原因", "本項人工PI核銷", "人工PI發送日期",
-        "本項調價處置", "調價規則明細", "整張訂單PI狀態", "區域(RBU)", analysis.orderCol, "Item",
+        COL_ITEM_RELEASE, COL_ITEM_BLOCK_REASON, COL_ORDER_RELEASE, COL_ORDER_BLOCK_REASON,
+        "本項人工PI核銷", "人工PI發送日期",
+        "本項調價處置", "調價規則明細", "整張訂單PI狀態", "區域(RBU)", analysis.orderCol, analysis.itemCol,
         "Sold-to Name(F)", "PO No.", "Model", "Order Quantity", "Net value", "Curr.",
         "是否專案報價", "CRM Quotation", "Quotation Valid to",
         "Header create date", "Pricing Date", "Need by date", analysis.delivCol, analysis.respCol,
-      ];
+      ].filter((c) => detailKeySet.has(c));
       const priceActionMatrix = analysis.priceActionRows.map((r) => priceActionCols.map((col) => r[col] ?? ""));
 
       const extraDetailCols = [
         "本項調價處置", "調價規則明細", "是否專案報價", "區域(RBU)",
-        "是否可發PI", "不可發PI原因", "整張訂單PI狀態", "人工PI紀錄比對", "PI判斷分類", "訂單調價處置",
+        COL_ITEM_RELEASE, COL_ITEM_BLOCK_REASON,
+        COL_ORDER_RELEASE, COL_ORDER_BLOCK_REASON,
+        "整張訂單PI狀態", "人工PI紀錄比對", "PI判斷分類", "訂單調價處置",
         "訂單總項數", "缺交期項數", "停發日起回覆項數", "Fix未鎖定項數",
         "本項有無交期", "本項是否停發日起回覆", "本項人工PI核銷", "人工PI發送日期", "Fix鎖定狀態",
       ];
@@ -1463,10 +1712,11 @@
 
       const sheets = [
         { name: "統計摘要", xml: buildWorksheetXml(summaryCols, summaryRows, { addAutoFilter: false }) },
-        { name: "未發PI清單", xml: buildWorksheetXml(orderCols, analysis.unissuedOrders.map(mapOrderRow), { statusColIdx: 1 }) },
-        { name: "需改新價與效期延長清單", xml: buildWorksheetXml(priceActionCols, priceActionMatrix, { statusColIdx: 0 }) },
-        { name: "全部訂單彙總", xml: buildWorksheetXml(orderCols, analysis.orderSummary.map(mapOrderRow), { statusColIdx: 1 }) },
-        { name: "原始明細_含PI與調價狀態", xml: buildWorksheetXml(detailCols, detailMatrix, { statusColIdx: analysis.headers.length + 4 }) },
+        { name: "逐項待發PI明細(By Line Item)", xml: buildWorksheetXml(lineItemTodoCols, lineItemTodoMatrix, { statusColIdxs: [0, 2] }) },
+        { name: "整單待發PI清單(直客整單)", xml: buildWorksheetXml(orderCols, analysis.unissuedOrders.map(mapOrderRow), { statusColIdxs: [1] }) },
+        { name: "需改新價與效期延長清單", xml: buildWorksheetXml(priceActionCols, priceActionMatrix, { statusColIdxs: [0, 2] }) },
+        { name: "全部訂單彙總", xml: buildWorksheetXml(orderCols, analysis.orderSummary.map(mapOrderRow), { statusColIdxs: [1] }) },
+        { name: "原始明細_含PI與調價狀態", xml: buildWorksheetXml(detailCols, detailMatrix, { statusColIdxs: [analysis.headers.length + 4, analysis.headers.length + 6] }) },
       ];
 
       const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1549,7 +1799,7 @@
     let currentLogSheets = null;
     let currentLogFileName = "";
     let currentAnalysis = null;
-    let activeTab = "canSend";
+    let activeTab = "itemCanSend";
 
     const els = {
       dropzone: document.getElementById("dropzone"),
@@ -1579,20 +1829,27 @@
       errorBox: document.getElementById("errorBox"),
       resultSection: document.getElementById("resultSection"),
       metaStrip: document.getElementById("metaStrip"),
+      kpiItemCanSend: document.getElementById("kpiItemCanSend"),
+      kpiItemCanSendSub: document.getElementById("kpiItemCanSendSub"),
+      kpiItemBlocked: document.getElementById("kpiItemBlocked"),
+      kpiItemBlockedSub: document.getElementById("kpiItemBlockedSub"),
+      kpiDiffItems: document.getElementById("kpiDiffItems"),
+      kpiDiffItemsSub: document.getElementById("kpiDiffItemsSub"),
+      kpiItemDone: document.getElementById("kpiItemDone"),
+      kpiItemDoneSub: document.getElementById("kpiItemDoneSub"),
       kpiCanSend: document.getElementById("kpiCanSend"),
       kpiCanSendSub: document.getElementById("kpiCanSendSub"),
       kpiBlocked: document.getElementById("kpiBlocked"),
       kpiBlockedSub: document.getElementById("kpiBlockedSub"),
-      kpiManualSent: document.getElementById("kpiManualSent"),
-      kpiManualSentSub: document.getElementById("kpiManualSentSub"),
-      kpiIssued: document.getElementById("kpiIssued"),
-      kpiIssuedSub: document.getElementById("kpiIssuedSub"),
+      kpiOrderDone: document.getElementById("kpiOrderDone"),
+      kpiOrderDoneSub: document.getElementById("kpiOrderDoneSub"),
       kpiReprice: document.getElementById("kpiReprice"),
       kpiRepriceSub: document.getElementById("kpiRepriceSub"),
       kpiExtend: document.getElementById("kpiExtend"),
       kpiExtendSub: document.getElementById("kpiExtendSub"),
       searchInput: document.getElementById("searchInput"),
-      copyCanSendBtn: document.getElementById("copyCanSendBtn"),
+      copyItemCanSendBtn: document.getElementById("copyItemCanSendBtn"),
+      copyOrderCanSendBtn: document.getElementById("copyOrderCanSendBtn"),
       exportXlsxBtn: document.getElementById("exportXlsxBtn"),
       tableHead: document.querySelector("#resultTable thead"),
       tableBody: document.querySelector("#resultTable tbody"),
@@ -1690,14 +1947,21 @@
         <span><strong>有效訂單：</strong>${s.totalOrders.toLocaleString()} 張（${s.validLineItems.toLocaleString()} 筆明細）</span>
         <span><strong>排除非訂單列：</strong>${s.excludedRows} 筆</span>
       `;
+      els.kpiItemCanSend.textContent = `${s.itemCanSendCount.toLocaleString()} 筆`;
+      els.kpiItemCanSendSub.textContent = `涉及 ${s.itemCanSendOrders.toLocaleString()} 張訂單｜本項有交期且免改價`;
+      els.kpiItemBlocked.textContent = `${s.itemBlockedCount.toLocaleString()} 筆`;
+      els.kpiItemBlockedSub.textContent = `涉及 ${s.itemBlockedOrders.toLocaleString()} 張訂單｜本項缺交期或需改價`;
+      els.kpiDiffItems.textContent = `${s.diffCanSendItems.toLocaleString()} 筆`;
+      els.kpiDiffItemsSub.textContent = `涉及 ${s.diffCanSendOrders.toLocaleString()} 張單｜一般客可先發、直客需等齊`;
+      els.kpiItemDone.textContent = `${(s.itemManualSentCount + s.itemAutoSentCount).toLocaleString()} 筆`;
+      els.kpiItemDoneSub.textContent = `人工核銷 ${s.itemManualSentCount.toLocaleString()} 筆 / Auto ${s.itemAutoSentCount.toLocaleString()} 筆`;
+
       els.kpiCanSend.textContent = `${s.canSendPiOrders.toLocaleString()} 張`;
-      els.kpiCanSendSub.textContent = "未發項交期已齊且全免改價";
+      els.kpiCanSendSub.textContent = "整單未發項全齊且免改價";
       els.kpiBlocked.textContent = `${s.blockedPiOrders.toLocaleString()} 張`;
       els.kpiBlockedSub.textContent = `含 ${s.partialManualSentOrders} 張部分已發人工PI`;
-      els.kpiManualSent.textContent = `${s.manualSentOrders.toLocaleString()} 張`;
-      els.kpiManualSentSub.textContent = `共 ${s.manualSentLineItems.toLocaleString()} 筆明細已核銷`;
-      els.kpiIssued.textContent = `${s.issuedOrders.toLocaleString()} 張`;
-      els.kpiIssuedSub.textContent = `共 ${s.issuedLineItems.toLocaleString()} 筆明細`;
+      els.kpiOrderDone.textContent = `${(s.manualSentOrders + s.issuedOrders).toLocaleString()} 張`;
+      els.kpiOrderDoneSub.textContent = `人工全核銷 ${s.manualSentOrders} 張 / Auto ${s.issuedOrders} 張`;
       els.kpiReprice.textContent = `${s.repriceItems.toLocaleString()} 筆`;
       els.kpiRepriceSub.textContent = `涉及 ${s.repriceOrders} 張訂單`;
       els.kpiExtend.textContent = `${s.extendQuoteItems.toLocaleString()} 筆`;
@@ -1721,27 +1985,71 @@
       if (!currentAnalysis) return;
       const kw = els.searchInput.value.trim().toLowerCase();
 
+      if (activeTab === "itemCanSend" || activeTab === "itemBlocked") {
+        const cols = [
+          currentAnalysis.orderCol, currentAnalysis.itemCol,
+          COL_ITEM_RELEASE, COL_ITEM_BLOCK_REASON,
+          COL_ORDER_RELEASE, COL_ORDER_BLOCK_REASON,
+          "本項調價處置", "Sold-to Name(F)", "PO No.", "Model",
+          "Order Quantity", "Net value", currentAnalysis.delivCol, currentAnalysis.respCol, "本項人工PI核銷",
+        ];
+        els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
+        const baseRows = activeTab === "itemCanSend" ? currentAnalysis.itemCanSendRows : currentAnalysis.itemBlockedRows;
+        const rows = baseRows.filter((r) => {
+          if (!kw) return true;
+          return [
+            r[currentAnalysis.orderCol], r[currentAnalysis.itemCol],
+            r[COL_ITEM_RELEASE], r[COL_ITEM_BLOCK_REASON], r[COL_ORDER_RELEASE], r[COL_ORDER_BLOCK_REASON],
+            r["Sold-to Name(F)"], r["PO No."], r["Model"], r["本項調價處置"],
+          ].some((v) => String(v ?? "").toLowerCase().includes(kw));
+        });
+        els.tableBody.innerHTML = rows.length
+          ? rows.map((r) => `<tr>
+              <td><strong>${escapeHtml(r[currentAnalysis.orderCol])}</strong></td>
+              <td>${escapeHtml(r[currentAnalysis.itemCol])}</td>
+              <td><span class="pill ${releasePillClass(r[COL_ITEM_RELEASE])}">${escapeHtml(r[COL_ITEM_RELEASE])}</span></td>
+              <td class="wrap">${escapeHtml(r[COL_ITEM_BLOCK_REASON])}</td>
+              <td><span class="pill ${releasePillClass(r[COL_ORDER_RELEASE])}">${escapeHtml(r[COL_ORDER_RELEASE])}</span></td>
+              <td class="wrap">${escapeHtml(r[COL_ORDER_BLOCK_REASON])}</td>
+              <td><span class="pill ${pricePillClass(r["本項調價處置"])}">${escapeHtml(r["本項調價處置"])}</span></td>
+              <td class="wrap">${escapeHtml(r["Sold-to Name(F)"])}</td>
+              <td>${escapeHtml(r["PO No."])}</td>
+              <td>${escapeHtml(r["Model"])}</td>
+              <td class="num">${escapeHtml(r["Order Quantity"])}</td>
+              <td class="num">${formatMoney(r["Net value"])}</td>
+              <td>${escapeHtml(r[currentAnalysis.delivCol])}</td>
+              <td>${escapeHtml(r[currentAnalysis.respCol])}</td>
+              <td>${escapeHtml(r["本項人工PI核銷"])}</td>
+            </tr>`).join("")
+          : `<tr><td colspan="${cols.length}" style="text-align:center;color:#5b6777;padding:24px;">查無符合條件的資料</td></tr>`;
+        return;
+      }
+
       if (activeTab === "priceAction") {
         const cols = [
-          "是否可發PI", "不可發PI原因", "本項人工PI核銷", "本項調價處置", "調價規則明細",
-          currentAnalysis.orderCol, "Item", "Sold-to Name(F)", "Model",
+          COL_ITEM_RELEASE, COL_ITEM_BLOCK_REASON, COL_ORDER_RELEASE, "本項人工PI核銷", "本項調價處置", "調價規則明細",
+          currentAnalysis.orderCol, currentAnalysis.itemCol, "Sold-to Name(F)", "Model",
           "CRM Quotation", "Quotation Valid to", "Pricing Date", "Need by date", currentAnalysis.delivCol,
         ];
         els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
         const rows = currentAnalysis.priceActionRows.filter((r) => {
           if (!kw) return true;
-          return [r[currentAnalysis.orderCol], r["是否可發PI"], r["本項人工PI核銷"], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["CRM Quotation"], r["本項調價處置"], r["調價規則明細"]]
-            .some((v) => String(v ?? "").toLowerCase().includes(kw));
+          return [
+            r[currentAnalysis.orderCol], r[COL_ITEM_RELEASE], r[COL_ORDER_RELEASE],
+            r["本項人工PI核銷"], r["Sold-to Name(F)"], r["PO No."], r["Model"],
+            r["CRM Quotation"], r["本項調價處置"], r["調價規則明細"],
+          ].some((v) => String(v ?? "").toLowerCase().includes(kw));
         });
         els.tableBody.innerHTML = rows.length
           ? rows.map((r) => `<tr>
-              <td><span class="pill ${releasePillClass(r["是否可發PI"])}">${escapeHtml(r["是否可發PI"])}</span></td>
-              <td class="wrap">${escapeHtml(r["不可發PI原因"])}</td>
+              <td><span class="pill ${releasePillClass(r[COL_ITEM_RELEASE])}">${escapeHtml(r[COL_ITEM_RELEASE])}</span></td>
+              <td class="wrap">${escapeHtml(r[COL_ITEM_BLOCK_REASON])}</td>
+              <td><span class="pill ${releasePillClass(r[COL_ORDER_RELEASE])}">${escapeHtml(r[COL_ORDER_RELEASE])}</span></td>
               <td>${escapeHtml(r["本項人工PI核銷"])}</td>
               <td><span class="pill ${pricePillClass(r["本項調價處置"])}">${escapeHtml(r["本項調價處置"])}</span></td>
               <td class="wrap">${escapeHtml(r["調價規則明細"])}</td>
               <td><strong>${escapeHtml(r[currentAnalysis.orderCol])}</strong></td>
-              <td>${escapeHtml(r["Item"])}</td>
+              <td>${escapeHtml(r[currentAnalysis.itemCol])}</td>
               <td class="wrap">${escapeHtml(r["Sold-to Name(F)"])}</td>
               <td>${escapeHtml(r["Model"])}</td>
               <td>${escapeHtml(r["CRM Quotation"])}</td>
@@ -1754,54 +2062,23 @@
         return;
       }
 
-      if (activeTab === "missingItems") {
-        const cols = [
-          currentAnalysis.orderCol, "Item", "是否可發PI", "不可發PI原因", "本項人工PI核銷",
-          "Sold-to Name(F)", "Model", "Order Quantity", "Net value",
-          currentAnalysis.delivCol, currentAnalysis.respCol, "本項調價處置",
-        ];
-        els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
-        const rows = currentAnalysis.pendingSendItems.filter((r) => {
-          if (!kw) return true;
-          return [r[currentAnalysis.orderCol], r["是否可發PI"], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["本項調價處置"]]
-            .some((v) => String(v ?? "").toLowerCase().includes(kw));
-        });
-        els.tableBody.innerHTML = rows.length
-          ? rows.map((r) => `<tr>
-              <td><strong>${escapeHtml(r[currentAnalysis.orderCol])}</strong></td>
-              <td>${escapeHtml(r["Item"])}</td>
-              <td><span class="pill ${releasePillClass(r["是否可發PI"])}">${escapeHtml(r["是否可發PI"])}</span></td>
-              <td class="wrap">${escapeHtml(r["不可發PI原因"])}</td>
-              <td>${escapeHtml(r["本項人工PI核銷"])}</td>
-              <td class="wrap">${escapeHtml(r["Sold-to Name(F)"])}</td>
-              <td>${escapeHtml(r["Model"])}</td>
-              <td class="num">${escapeHtml(r["Order Quantity"])}</td>
-              <td class="num">${formatMoney(r["Net value"])}</td>
-              <td>${escapeHtml(r[currentAnalysis.delivCol])}</td>
-              <td>${escapeHtml(r[currentAnalysis.respCol])}</td>
-              <td><span class="pill ${pricePillClass(r["本項調價處置"])}">${escapeHtml(r["本項調價處置"])}</span></td>
-            </tr>`).join("")
-          : `<tr><td colspan="${cols.length}" style="text-align:center;color:#5b6777;padding:24px;">查無符合條件的資料</td></tr>`;
-        return;
-      }
-
-      const source = activeTab === "canSend"
-        ? currentAnalysis.canSendOrders
-        : activeTab === "blocked"
-          ? currentAnalysis.blockedOrders
-          : activeTab === "manualSent"
-            ? currentAnalysis.manualSentOrders
-            : currentAnalysis.orderSummary;
+      const source = activeTab === "orderTodo"
+        ? currentAnalysis.unissuedOrders
+        : activeTab === "manualSent"
+          ? currentAnalysis.manualSentOrders
+          : currentAnalysis.orderSummary;
 
       const filtered = source.filter((o) => {
         if (!kw) return true;
-        return [o.orderId, o.canSendPi, o.blockReason, o.manualMatchStatus, o.soldTo, o.poNo, o.orderPriceAction, o.riskNotes]
+        return [o.orderId, o.canSendPi, o.blockReason, o.itemCanSendIds, o.manualMatchStatus, o.soldTo, o.poNo, o.orderPriceAction, o.riskNotes]
           .some((v) => String(v ?? "").toLowerCase().includes(kw));
       });
 
       const headers = [
-        currentAnalysis.orderCol, "是否可發PI", "不可發PI原因", "人工PI紀錄比對", "最新人工PI發送日",
-        "訂單調價處置", "客戶名稱", "最新回覆日", "總項數", "已發項", "未發項", "人工PI未發Item", "訂單總金額", "風險備註",
+        currentAnalysis.orderCol, COL_ORDER_RELEASE, COL_ORDER_BLOCK_REASON,
+        "逐項可發PI項數", "逐項可發PI_Item",
+        "人工PI紀錄比對", "最新人工PI發送日",
+        "訂單調價處置", "客戶名稱", "最新回覆日", "總項數", "已發項", "未發項", "訂單總金額", "風險備註",
       ];
       els.tableHead.innerHTML = `<tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>`;
       els.tableBody.innerHTML = filtered.length
@@ -1809,6 +2086,8 @@
             <td><strong>${escapeHtml(o.orderId)}</strong></td>
             <td><span class="pill ${releasePillClass(o.canSendPi)}">${escapeHtml(o.canSendPi)}</span></td>
             <td class="wrap">${escapeHtml(o.blockReason)}</td>
+            <td class="num">${o.itemCanSendCnt}</td>
+            <td class="wrap">${escapeHtml(o.itemCanSendIds)}</td>
             <td>${escapeHtml(o.manualMatchStatus)}</td>
             <td>${escapeHtml(o.latestManualSentDate)}</td>
             <td><span class="pill ${pricePillClass(o.orderPriceAction)}">${escapeHtml(o.orderPriceAction)}</span></td>
@@ -1817,7 +2096,6 @@
             <td class="num">${o.totalItems}</td>
             <td class="num">${o.manualLoggedCnt}</td>
             <td class="num">${o.manualUnloggedCnt}</td>
-            <td class="wrap">${escapeHtml(o.manualUnloggedItems)}</td>
             <td class="num">${formatMoney(o.totalNetValue)} ${escapeHtml(o.curr)}</td>
             <td class="wrap">${escapeHtml(o.riskNotes)}</td>
           </tr>`).join("")
@@ -1917,18 +2195,36 @@
       });
     });
 
-    els.copyCanSendBtn.addEventListener("click", async () => {
+    els.copyItemCanSendBtn.addEventListener("click", async () => {
+      if (!currentAnalysis) return;
+      const lines = currentAnalysis.itemCanSendRows.map(
+        (r) => `${r[currentAnalysis.orderCol]}\t${r[currentAnalysis.itemCol] ?? ""}`
+      );
+      if (lines.length === 0) {
+        showToast("目前沒有「逐項可發PI」的項次");
+        return;
+      }
+      const text = lines.join("\n");
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(`已複製 ${lines.length} 筆「逐項可發PI」清單（SO + Item，可直接貼上至 Excel / 紀錄表）`);
+      } catch {
+        prompt("請複製以下「逐項可發PI」清單：", text);
+      }
+    });
+
+    els.copyOrderCanSendBtn.addEventListener("click", async () => {
       if (!currentAnalysis) return;
       const text = currentAnalysis.canSendOrders.map((o) => o.orderId).join("\n");
       if (!text) {
-        showToast("目前沒有可發PI 的訂單");
+        showToast("目前沒有「整單可發PI（直客）」的訂單");
         return;
       }
       try {
         await navigator.clipboard.writeText(text);
-        showToast(`已複製 ${currentAnalysis.canSendOrders.length} 筆「可發PI」訂單號（可直接貼上至 SAP）`);
+        showToast(`已複製 ${currentAnalysis.canSendOrders.length} 筆「整單可發PI」訂單號（可直接貼上至 SAP）`);
       } catch {
-        prompt("請複製以下「可發PI」訂單號：", text);
+        prompt("請複製以下「整單可發PI」訂單號：", text);
       }
     });
 
