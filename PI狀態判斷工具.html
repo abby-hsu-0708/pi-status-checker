@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>人工 PI 狀態判斷工具（本機離線版）</title>
+  <title>人工 PI 與 2027 調價判斷工具（本機離線雙檔版）</title>
   <style>
     :root {
       --bg: #f4f6f9;
@@ -19,6 +19,10 @@
       --ok-text: #274e13;
       --warn-bg: #fff2cc;
       --warn-text: #7f6000;
+      --cansend-bg: #ddebf7;
+      --cansend-text: #1f4e78;
+      --extend-bg: #ead1dc;
+      --extend-text: #741b47;
     }
     * { box-sizing: border-box; }
     body {
@@ -29,7 +33,7 @@
       color: var(--text);
       line-height: 1.5;
     }
-    .container { max-width: 1320px; margin: 0 auto; }
+    .container { max-width: 1380px; margin: 0 auto; }
     header {
       background: var(--primary);
       color: #fff;
@@ -59,21 +63,37 @@
       padding: 18px 20px;
       margin-bottom: 16px;
     }
+    .dropzone-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 14px;
+    }
     .dropzone {
       border: 2px dashed #93acc7;
       border-radius: 8px;
-      padding: 28px 20px;
+      padding: 22px 18px;
       text-align: center;
       background: #f9fbfd;
       cursor: pointer;
       transition: border-color 0.15s, background 0.15s;
     }
-    .dropzone.dragover {
-      border-color: var(--primary);
-      background: #edf4fb;
+    .dropzone.dragover { border-color: var(--primary); background: #edf4fb; }
+    .dropzone.loaded { border-style: solid; border-color: #2e7d32; background: #f4faf5; }
+    .dropzone strong { color: var(--primary); font-size: 14px; display: block; }
+    .dropzone.loaded strong { color: var(--ok-text); }
+    .dropzone .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+    .log-mapping-bar {
+      display: none;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: flex-end;
+      margin-top: 12px;
+      padding: 12px 14px;
+      background: #f5f9fc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
     }
-    .dropzone strong { color: var(--primary); font-size: 15px; }
-    .dropzone .hint { color: var(--muted); font-size: 13px; margin-top: 6px; }
+    .log-mapping-bar.show { display: flex; }
     .config-bar {
       display: flex;
       flex-wrap: wrap;
@@ -85,13 +105,14 @@
     }
     .field { display: flex; flex-direction: column; gap: 4px; }
     .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
-    .field input {
+    .field input, .field select {
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 7px 10px;
       font-size: 13px;
-      width: 170px;
+      min-width: 155px;
       font-family: inherit;
+      background: #fff;
     }
     .btn {
       border: 1px solid transparent;
@@ -106,6 +127,8 @@
     .btn-primary:hover { background: var(--primary-hover); }
     .btn-secondary { background: #fff; color: var(--primary); border-color: var(--primary); }
     .btn-secondary:hover { background: #f0f5fa; }
+    .btn-ghost { background: #fff; color: var(--danger-text); border-color: #e6b8a2; }
+    .btn-ghost:hover { background: #fdf3ee; }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .error-box {
       display: none;
@@ -118,7 +141,7 @@
     }
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
       gap: 12px;
       margin-bottom: 16px;
     }
@@ -129,14 +152,18 @@
       padding: 14px 16px;
     }
     .kpi-card .label { font-size: 12px; color: var(--muted); }
-    .kpi-card .value { font-size: 26px; font-weight: 700; margin: 4px 0; }
+    .kpi-card .value { font-size: 24px; font-weight: 700; margin: 4px 0; }
     .kpi-card .sub { font-size: 12px; color: var(--muted); }
+    .kpi-cansend { border-left: 4px solid #1f4e78; }
+    .kpi-cansend .value { color: #1f4e78; }
+    .kpi-issued { border-left: 4px solid #274e13; }
     .kpi-issued .value { color: var(--ok-text); }
     .kpi-unissued { border-left: 4px solid #c55a11; }
     .kpi-unissued .value { color: var(--danger-text); }
+    .kpi-extend { border-left: 4px solid #741b47; }
+    .kpi-extend .value { color: var(--extend-text); }
     .kpi-warn { border-left: 4px solid #bf9000; }
     .kpi-warn .value { color: var(--warn-text); }
-
     .toolbar {
       display: flex;
       justify-content: space-between;
@@ -147,7 +174,7 @@
     }
     .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
     .tab {
-      padding: 7px 14px;
+      padding: 7px 13px;
       border-radius: 6px;
       border: 1px solid var(--border);
       background: #f8fafc;
@@ -194,7 +221,7 @@
     }
     tbody tr:hover { background: #f6f9fc; }
     td.num { text-align: right; font-variant-numeric: tabular-nums; }
-    td.wrap { white-space: normal; max-width: 280px; }
+    td.wrap { white-space: normal; max-width: 290px; }
     .pill {
       display: inline-block;
       padding: 2px 8px;
@@ -204,13 +231,9 @@
     }
     .pill-unissued { background: var(--danger-bg); color: var(--danger-text); }
     .pill-issued { background: var(--ok-bg); color: var(--ok-text); }
-    .pill-cansend { background: #ddebf7; color: #1f4e78; }
+    .pill-cansend { background: var(--cansend-bg); color: var(--cansend-text); }
     .pill-warn { background: var(--warn-bg); color: var(--warn-text); }
-    .pill-extend { background: #ead1dc; color: #741b47; }
-    .kpi-cansend { border-left: 4px solid #1f4e78; }
-    .kpi-cansend .value { color: #1f4e78; }
-    .kpi-extend { border-left: 4px solid #741b47; }
-    .kpi-extend .value { color: #741b47; }
+    .pill-extend { background: var(--extend-bg); color: var(--extend-text); }
     .meta-strip {
       font-size: 12px;
       color: var(--muted);
@@ -240,17 +263,40 @@
   <div class="container">
     <header>
       <div>
-        <h1>人工 PI 與 2027 調價／報價效期判斷工具</h1>
-        <p>同時判斷：整張訂單是否已發人工 PI（含 12/1 停發日規則）與 2027 需改新價／報價效期延長（新價生效日 2027-02-01，Pricing Date >= 2027-02-01 免改價）</p>
+        <h1>人工 PI 核銷與 2027 調價／報價效期判斷工具</h1>
+        <p>支援雙檔離線比對：11/30 前視為 Auto PI；12/1 起自動比對 SharePoint 人工 PI 紀錄表核銷，並同步檢查 2027 改新價與報價效期延長</p>
       </div>
-      <div class="badge-offline">本機離線運算・資料不上傳雲端</div>
+      <div class="badge-offline">本機離線雙檔運算・資料不上傳雲端</div>
     </header>
 
     <section class="panel">
-      <div id="dropzone" class="dropzone">
-        <strong>點擊選擇或拖曳 SAP Backlog Excel 檔（.xlsx）至此</strong>
-        <div class="hint">自動排除 Sales Doc. 空白之 SAP 合計列，處理完成後可直接匯出 5 工作表完整判斷報表</div>
-        <input id="fileInput" type="file" accept=".xlsx" class="hidden" />
+      <div class="dropzone-grid">
+        <div id="dropzone" class="dropzone">
+          <strong id="backlogZoneTitle">1. 點擊選擇或拖曳 SAP Backlog Excel（必填，.xlsx）</strong>
+          <div id="backlogZoneHint" class="hint">自動排除 Sales Doc. 空白之 SAP 合計列</div>
+          <input id="fileInput" type="file" accept=".xlsx" class="hidden" />
+        </div>
+        <div id="logDropzone" class="dropzone">
+          <strong id="logZoneTitle">2. 點擊選擇或拖曳人工 PI 紀錄表（選填，如 SharePoint 同步 Backup .xlsx）</strong>
+          <div id="logZoneHint" class="hint">自動鎖定含 SO / Item No. 欄位之工作表（例如 Backlog）並核銷已發送項次</div>
+          <input id="logFileInput" type="file" accept=".xlsx" class="hidden" />
+        </div>
+      </div>
+
+      <div id="logMappingBar" class="log-mapping-bar">
+        <div class="field">
+          <label for="logSheetSelect">紀錄表工作表</label>
+          <select id="logSheetSelect"></select>
+        </div>
+        <div class="field">
+          <label for="logOrderColSelect">紀錄表訂單號欄位</label>
+          <select id="logOrderColSelect"></select>
+        </div>
+        <div class="field">
+          <label for="logItemColSelect">紀錄表項次欄位</label>
+          <select id="logItemColSelect"></select>
+        </div>
+        <button id="clearLogBtn" class="btn btn-ghost" type="button">清除紀錄表</button>
       </div>
 
       <div class="config-bar">
@@ -275,23 +321,23 @@
           <input id="quoteSafeDateInput" type="date" value="2027-03-01" />
         </div>
         <div class="field">
-          <label for="orderColInput">訂單編號欄位</label>
+          <label for="orderColInput">Backlog 訂單號欄</label>
           <input id="orderColInput" type="text" value="Sales Doc." />
         </div>
         <div class="field">
-          <label for="delivColInput">交期欄位</label>
+          <label for="delivColInput">Backlog 交期欄</label>
           <input id="delivColInput" type="text" value="Con Deliv. dat" />
         </div>
         <div class="field">
-          <label for="respColInput">回覆日欄位</label>
+          <label for="respColInput">Backlog 回覆日欄</label>
           <input id="respColInput" type="text" value="Response Date" />
         </div>
         <div class="field">
-          <label for="itemColInput">項次欄位</label>
+          <label for="itemColInput">Backlog 項次欄</label>
           <input id="itemColInput" type="text" value="Item" />
         </div>
         <div class="field">
-          <label for="fixColInput">鎖定標記欄位</label>
+          <label for="fixColInput">Backlog Fix 欄</label>
           <input id="fixColInput" type="text" value="Fix" />
         </div>
         <button id="recalcBtn" class="btn btn-secondary" disabled>套用設定並重新計算</button>
@@ -306,7 +352,7 @@
         <div class="kpi-card kpi-cansend">
           <div class="label">可發PI（立即放行）</div>
           <div id="kpiCanSend" class="value">0</div>
-          <div id="kpiCanSendSub" class="sub">交期已齊且整張單皆免改價</div>
+          <div id="kpiCanSendSub" class="sub">未發項交期已齊且全免改價</div>
         </div>
         <div class="kpi-card kpi-unissued">
           <div class="label">不可發PI（攔截待處理）</div>
@@ -314,9 +360,14 @@
           <div id="kpiBlockedSub" class="sub">缺交期或含改價／延長效期項</div>
         </div>
         <div class="kpi-card kpi-issued">
-          <div class="label">已發PI（無須再發）</div>
+          <div class="label">已發人工PI（已核銷）</div>
+          <div id="kpiManualSent" class="value">0</div>
+          <div id="kpiManualSentSub" class="sub">紀錄表全項核銷</div>
+        </div>
+        <div class="kpi-card kpi-issued">
+          <div class="label">已發Auto PI（無須再發）</div>
           <div id="kpiIssued" class="value">0</div>
-          <div id="kpiIssuedSub" class="sub">全部有交期且回覆日早於停發日</div>
+          <div id="kpiIssuedSub" class="sub">11/30 前全有交期</div>
         </div>
         <div class="kpi-card kpi-unissued">
           <div class="label">2027 需改新價（無報價單）</div>
@@ -328,11 +379,6 @@
           <div id="kpiExtend" class="value">0</div>
           <div id="kpiExtendSub" class="sub">涉及 0 張訂單</div>
         </div>
-        <div class="kpi-card kpi-warn">
-          <div class="label">2027 待回單 / 待查效期</div>
-          <div id="kpiPendingPrice" class="value">0</div>
-          <div id="kpiPendingPriceSub" class="sub">涉及 0 張訂單｜已套用新價 0 筆</div>
-        </div>
       </div>
 
       <section class="panel">
@@ -340,13 +386,14 @@
           <div class="tabs">
             <button class="tab active" data-tab="canSend">可發PI 清單</button>
             <button class="tab" data-tab="blocked">不可發PI 清單</button>
+            <button class="tab" data-tab="manualSent">已發人工PI（核銷）</button>
             <button class="tab" data-tab="priceAction">需改新價 / 延長效期</button>
             <button class="tab" data-tab="all">全部訂單彙總</button>
-            <button class="tab" data-tab="missingItems">未發PI 觸發明細</button>
+            <button class="tab" data-tab="missingItems">尚未發送明細</button>
           </div>
           <div class="actions">
             <input id="searchInput" class="search-input" type="text" placeholder="搜尋訂單號 / 客戶 / PO No." />
-            <button id="copyUnissuedBtn" class="btn btn-secondary">複製「可發PI」訂單號</button>
+            <button id="copyCanSendBtn" class="btn btn-secondary">複製「可發PI」訂單號</button>
             <button id="exportXlsxBtn" class="btn btn-primary">下載 Excel 判斷報表 (.xlsx)</button>
           </div>
         </div>
@@ -405,7 +452,6 @@
     async function unzipEntries(arrayBuffer) {
       const view = new DataView(arrayBuffer);
       const bytes = new Uint8Array(arrayBuffer);
-      // 尋找 End of Central Directory (0x06054b50)
       let eocdOffset = -1;
       const minOffset = Math.max(0, bytes.length - 65557);
       for (let i = bytes.length - 22; i >= minOffset; i--) {
@@ -450,7 +496,6 @@
           else throw new Error(`不支援的 ZIP 壓縮方法：${entry.method}`);
           return decoder.decode(content);
         },
-        keys() { return Array.from(entries.keys()); },
       };
     }
 
@@ -480,7 +525,6 @@
         lhv.setUint32(22, rawBytes.length, true);
         lhv.setUint16(26, nameBytes.length, true);
         lh.set(nameBytes, 30);
-
         localParts.push(lh, payload);
 
         const ch = new Uint8Array(46 + nameBytes.length);
@@ -516,7 +560,7 @@
     }
 
     // =========================================================================
-    // 2. 純原生 .xlsx 解析引擎（支援 sharedStrings、日期樣式、空儲存格定位）
+    // 2. 純原生 .xlsx 解析引擎（支援多工作表解析、sharedStrings 與日期轉換）
     // =========================================================================
     const BUILTIN_DATE_FMTS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47]);
 
@@ -533,7 +577,6 @@
     function excelSerialToIsoDate(serial) {
       if (typeof serial !== "number" || !isFinite(serial)) return String(serial);
       const days = Math.floor(serial);
-      // Excel 1900 日期系統（含 1900/02/29 歷史偏差修正）
       const utcDays = days > 59 ? days - 25569 : days - 25568;
       const d = new Date(utcDays * 86400000);
       if (isNaN(d.getTime())) return String(serial);
@@ -546,9 +589,7 @@
     function colRefToIndex(ref) {
       const letters = ref.replace(/[0-9]/g, "");
       let idx = 0;
-      for (let i = 0; i < letters.length; i++) {
-        idx = idx * 26 + (letters.charCodeAt(i) - 64);
-      }
+      for (let i = 0; i < letters.length; i++) idx = idx * 26 + (letters.charCodeAt(i) - 64);
       return idx - 1;
     }
 
@@ -563,7 +604,7 @@
       return s;
     }
 
-    async function parseXlsx(arrayBuffer) {
+    async function parseXlsxAllSheets(arrayBuffer) {
       const zip = await unzipEntries(arrayBuffer);
       const parser = new DOMParser();
 
@@ -579,7 +620,6 @@
         relMap.set(rel.getAttribute("Id"), rel.getAttribute("Target"));
       }
 
-      // 解析 sharedStrings
       const sharedStrings = [];
       const sstXml = await zip.getText("xl/sharedStrings.xml");
       if (sstXml) {
@@ -593,7 +633,6 @@
         }
       }
 
-      // 解析 styles.xml 判斷哪些 xf index 屬於日期格式
       const dateStyleSet = new Set();
       const stylesXml = await zip.getText("xl/styles.xml");
       if (stylesXml) {
@@ -614,7 +653,7 @@
         }
       }
 
-      // 依序尋找第一個包含超過 1 列資料的工作表
+      const parsedSheets = [];
       const sheets = wbDoc.getElementsByTagName("sheet");
       for (let sIdx = 0; sIdx < sheets.length; sIdx++) {
         const sheetName = sheets[sIdx].getAttribute("name");
@@ -628,7 +667,7 @@
 
         const sheetDoc = parser.parseFromString(sheetXml, "application/xml");
         const rowNodes = sheetDoc.getElementsByTagName("row");
-        if (rowNodes.length <= 1) continue;
+        if (rowNodes.length === 0) continue;
 
         const rows = [];
         let maxCols = 0;
@@ -675,9 +714,7 @@
         }
 
         const headers = [];
-        for (let i = 0; i < maxCols; i++) {
-          headers.push(String(rows[0][i] ?? "").trim());
-        }
+        for (let i = 0; i < maxCols; i++) headers.push(String(rows[0]?.[i] ?? "").trim());
         const dataRows = [];
         for (let r = 1; r < rows.length; r++) {
           const obj = {};
@@ -686,14 +723,42 @@
           }
           dataRows.push(obj);
         }
-        return { sheetName, headers: headers.filter(Boolean), rows: dataRows };
+        parsedSheets.push({ sheetName, headers: headers.filter(Boolean), rows: dataRows });
       }
-      throw new Error("檔案中找不到包含資料列的工作表。");
+      if (parsedSheets.length === 0) throw new Error("檔案中找不到包含資料的工作表。");
+      return parsedSheets;
+    }
+
+    async function parseXlsx(arrayBuffer) {
+      const sheets = await parseXlsxAllSheets(arrayBuffer);
+      return sheets.find((s) => s.rows.length > 0) || sheets[0];
     }
 
     // =========================================================================
-    // 3. PI 判斷核心邏輯（與 Python 版 check_pi_status.py 規則完全一致）
+    // 3. 人工 PI 核銷與 2027 調價核心邏輯（與 check_pi_status.py 100% 一致）
     // =========================================================================
+    const ACTION_REPRICE = "需改新價";
+    const ACTION_EXTEND_OR_REPRICE = "需延長報價效期 / 改新價";
+    const ACTION_PENDING = "待回單 / 待查效期";
+    const ACTION_APPLIED_NEW = "免改價（已套用新價）";
+    const ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）";
+
+    const RELEASE_CAN_SEND = "可發PI";
+    const RELEASE_BLOCKED = "不可發PI";
+    const RELEASE_MANUAL_SENT = "已發人工PI（無須再發）";
+    const RELEASE_ALREADY_SENT = "已發Auto PI（無須再發）";
+
+    const MANUAL_ORDER_CANDIDATES = [
+      "sales doc.", "sales doc", "sales order", "sales order no.", "sales order no",
+      "so", "so no.", "so no", "order no.", "order no", "訂單編號", "訂單號",
+    ];
+    const MANUAL_ITEM_CANDIDATES = [
+      "item", "line item", "item no.", "item no", "line", "line no.", "line no", "項次",
+    ];
+    const MANUAL_SENT_DATE_CANDIDATES = [
+      "發送日期", "sent date", "send date", "pi sent date", "pi date", "日期",
+    ];
+
     function isNonEmpty(val) {
       if (val === null || val === undefined) return false;
       if (typeof val === "number") return !isNaN(val);
@@ -703,7 +768,14 @@
 
     function cleanId(val) {
       if (!isNonEmpty(val)) return null;
-      return String(val).trim();
+      return String(val).trim().replace(/\.0$/, "");
+    }
+
+    function normalizeItemKey(val) {
+      const s = cleanId(val);
+      if (!s) return "";
+      if (/^\d+$/.test(s)) return String(Number(s));
+      return s;
     }
 
     function normalizeIsoDate(val) {
@@ -729,15 +801,79 @@
       });
     }
 
-    const ACTION_REPRICE = "需改新價";
-    const ACTION_EXTEND_OR_REPRICE = "需延長報價效期 / 改新價";
-    const ACTION_PENDING = "待回單 / 待查效期";
-    const ACTION_APPLIED_NEW = "免改價（已套用新價）";
-    const ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）";
+    function autoDetectColumn(headers, candidates) {
+      const lowerMap = new Map(headers.map((h) => [String(h).trim().toLowerCase(), String(h).trim()]));
+      for (const c of candidates) {
+        if (lowerMap.has(c)) return lowerMap.get(c);
+      }
+      return null;
+    }
 
-    const RELEASE_CAN_SEND = "可發PI";
-    const RELEASE_BLOCKED = "不可發PI";
-    const RELEASE_ALREADY_SENT = "已發PI（無須再發）";
+    function detectManualLogSheet(sheets) {
+      for (const sh of sheets) {
+        if (autoDetectColumn(sh.headers, MANUAL_ORDER_CANDIDATES) && autoDetectColumn(sh.headers, MANUAL_ITEM_CANDIDATES)) {
+          return sh.sheetName;
+        }
+      }
+      for (const sh of sheets) {
+        if (autoDetectColumn(sh.headers, MANUAL_ORDER_CANDIDATES)) return sh.sheetName;
+      }
+      return (sheets.find((s) => s.rows.length > 0) || sheets[0]).sheetName;
+    }
+
+    function buildManualPiLogIndex(sheets, logCfg = {}) {
+      const targetSheetName = logCfg.sheetName || detectManualLogSheet(sheets);
+      const target = sheets.find((s) => s.sheetName === targetSheetName) || sheets[0];
+      const cols = target.headers;
+      const orderCol = (logCfg.orderCol && cols.includes(logCfg.orderCol))
+        ? logCfg.orderCol
+        : autoDetectColumn(cols, MANUAL_ORDER_CANDIDATES);
+      if (!orderCol) {
+        throw new Error(`人工 PI 紀錄表工作表「${target.sheetName}」找不到訂單編號欄位（預期如 SO / Sales Doc.）。現有欄位：${cols.join(", ")}`);
+      }
+      let itemCol = null;
+      if (logCfg.itemCol === "__WHOLE_ORDER__") {
+        itemCol = null;
+      } else if (logCfg.itemCol && cols.includes(logCfg.itemCol)) {
+        itemCol = logCfg.itemCol;
+      } else if (!logCfg.itemCol) {
+        itemCol = autoDetectColumn(cols, MANUAL_ITEM_CANDIDATES);
+      }
+      const sentDateCol = autoDetectColumn(cols, MANUAL_SENT_DATE_CANDIDATES);
+
+      const pairDates = new Map();
+      const wholeOrderDates = new Map();
+      let validEntries = 0;
+
+      for (const row of target.rows) {
+        const oid = cleanId(row[orderCol]);
+        if (!oid) continue;
+        validEntries++;
+        const dtStr = sentDateCol ? normalizeIsoDate(row[sentDateCol]) : "";
+        if (itemCol) {
+          const itemKey = normalizeItemKey(row[itemCol]);
+          if (itemKey) {
+            const k = `${oid}|${itemKey}`;
+            if (!pairDates.has(k) || dtStr > pairDates.get(k)) pairDates.set(k, dtStr);
+          } else {
+            if (!wholeOrderDates.has(oid) || dtStr > wholeOrderDates.get(oid)) wholeOrderDates.set(oid, dtStr);
+          }
+        } else {
+          if (!wholeOrderDates.has(oid) || dtStr > wholeOrderDates.get(oid)) wholeOrderDates.set(oid, dtStr);
+        }
+      }
+
+      return {
+        fileName: logCfg.fileName || "manual_pi_log.xlsx",
+        sheetName: target.sheetName,
+        orderCol,
+        itemCol,
+        sentDateCol,
+        validEntries,
+        pairDates,
+        wholeOrderDates,
+      };
+    }
 
     function mapRbu(dcVal) {
       if (!isNonEmpty(dcVal)) return "MAT";
@@ -818,7 +954,7 @@
       return { action: ACTION_KEEP_OLD, desc: `A-1. 無報價單｜過渡期交期 <= ${cutoffStr}（維持現價）` };
     }
 
-    function analyzeData(parsed, cfg) {
+    function analyzeData(parsed, cfg, manualLogIndex = null) {
       const { headers, rows, sheetName } = parsed;
       const stopDate = cfg.stopDate ? normalizeIsoDate(cfg.stopDate) : "";
       const effDate = normalizeIsoDate(cfg.effDate || "2026-12-01") || "2026-12-01";
@@ -826,6 +962,7 @@
       const cutoffShipDate = normalizeIsoDate(cfg.cutoffShipDate || "2027-06-30") || "2027-06-30";
       const quoteSafeDate = normalizeIsoDate(cfg.quoteSafeDate || "2027-03-01") || "2027-03-01";
       const respCol = cfg.respCol || "Response Date";
+      const hasManualLog = Boolean(manualLogIndex);
 
       const requiredCols = [cfg.orderCol, cfg.delivCol];
       if (stopDate) requiredCols.push(respCol);
@@ -842,12 +979,27 @@
           excludedRows++;
           continue;
         }
+        const itemId = headers.includes(cfg.itemCol) ? (cleanId(row[cfg.itemCol]) || "") : "";
+        const itemKey = normalizeItemKey(itemId);
         const hasDeliv = isNonEmpty(row[cfg.delivCol]);
         const confirmIso = normalizeIsoDate(row[cfg.delivCol]);
         const respIso = headers.includes(respCol) ? normalizeIsoDate(row[respCol]) : "";
         const afterStop = Boolean(stopDate && respIso && respIso >= stopDate);
         const hasFix = headers.includes(cfg.fixCol) && isNonEmpty(row[cfg.fixCol]) && String(row[cfg.fixCol]).trim().toUpperCase() === "X";
         const unfixedWithDeliv = hasDeliv && !hasFix;
+
+        let manualLogged = false;
+        let manualSentDate = "";
+        if (hasManualLog) {
+          const pk = `${orderId}|${itemKey}`;
+          if (manualLogIndex.pairDates.has(pk)) {
+            manualLogged = true;
+            manualSentDate = manualLogIndex.pairDates.get(pk) || "";
+          } else if (manualLogIndex.wholeOrderDates.has(orderId)) {
+            manualLogged = true;
+            manualSentDate = manualLogIndex.wholeOrderDates.get(orderId) || "";
+          }
+        }
 
         const rbu = headers.includes("DC") ? mapRbu(row["DC"]) : "MAT";
         const orderDateIso = normalizeIsoDate(row["Header create date"]);
@@ -872,12 +1024,14 @@
         validRows.push({
           raw: row,
           orderId,
-          itemId: headers.includes(cfg.itemCol) ? (cleanId(row[cfg.itemCol]) || "") : "",
+          itemId,
           hasDeliv,
           respIso,
           afterStop,
           hasFix,
           unfixedWithDeliv,
+          manualLogged,
+          manualSentDate,
           rbu,
           orderDateIso,
           hasQuote,
@@ -898,6 +1052,7 @@
         let withDeliv = 0;
         let afterStopCnt = 0;
         let unfixedCnt = 0;
+        let manualLoggedCnt = 0;
         let repriceCnt = 0;
         let extendCnt = 0;
         let pendingPriceCnt = 0;
@@ -906,12 +1061,14 @@
         const poSet = new Set();
         const missingItems = [];
         const afterStopItems = [];
+        const manualUnloggedItems = [];
         const priceActionItems = [];
         let soldTo = "";
         let headerCreate = "";
         let curr = "";
         let maxResp = "";
         let minResp = "";
+        let latestManualSentDate = "";
         let hasLaterAddedMissing = false;
 
         for (const item of group) {
@@ -922,6 +1079,17 @@
             if (item.itemId) afterStopItems.push(item.itemId);
           }
           if (item.unfixedWithDeliv) unfixedCnt++;
+          if (hasManualLog) {
+            if (item.manualLogged) {
+              manualLoggedCnt++;
+              if (item.manualSentDate && (!latestManualSentDate || item.manualSentDate > latestManualSentDate)) {
+                latestManualSentDate = item.manualSentDate;
+              }
+            } else if (item.itemId) {
+              manualUnloggedItems.push(item.itemId);
+            }
+          }
+
           if (item.priceAction === ACTION_REPRICE) {
             repriceCnt++;
             if (item.itemId) priceActionItems.push(item.itemId);
@@ -948,25 +1116,13 @@
           if (!isNaN(nv)) totalNetValue += nv;
 
           if (!item.hasDeliv && isNonEmpty(r["Header create date"]) && isNonEmpty(r["Item create date"])) {
-            if (String(r["Item create date"]) > String(r["Header create date"])) {
-              hasLaterAddedMissing = true;
-            }
+            if (String(r["Item create date"]) > String(r["Header create date"])) hasLaterAddedMissing = true;
           }
         }
 
         const withoutDeliv = totalItems - withDeliv;
-        let piStatus;
-        let detailStatus;
-        if (withoutDeliv > 0) {
-          piStatus = "未發PI";
-          detailStatus = withDeliv === 0 ? "全部無交期" : "部分有交期";
-        } else if (afterStopCnt > 0) {
-          piStatus = "未發PI";
-          detailStatus = "停發日起回覆(全有交期)";
-        } else {
-          piStatus = "已發PI";
-          detailStatus = "全部有交期";
-        }
+        const manualUnloggedCnt = hasManualLog ? (totalItems - manualLoggedCnt) : totalItems;
+        const isAutoPi = withoutDeliv === 0 && afterStopCnt === 0;
 
         let orderPriceAction;
         if (repriceCnt > 0 && extendCnt > 0) orderPriceAction = "需改新價 + 需延長效期";
@@ -976,16 +1132,46 @@
         else if (appliedNewCnt > 0) orderPriceAction = ACTION_APPLIED_NEW;
         else orderPriceAction = ACTION_KEEP_OLD;
 
+        let piStatus;
+        let detailStatus;
+        let manualMatchStatus;
         let canSendPi;
         let blockReason = "";
-        if (piStatus === "已發PI") {
+
+        if (isAutoPi) {
+          piStatus = "已發Auto PI";
+          detailStatus = "全部有交期(Auto PI)";
+          manualMatchStatus = hasManualLog ? "Auto PI（無須比對）" : "未比對";
           canSendPi = RELEASE_ALREADY_SENT;
+        } else if (hasManualLog && manualUnloggedCnt === 0) {
+          piStatus = "已發人工PI";
+          detailStatus = "已發人工PI（紀錄表全項核銷）";
+          manualMatchStatus = `全項已發（${manualLoggedCnt}/${totalItems}）`;
+          canSendPi = RELEASE_MANUAL_SENT;
         } else {
+          const targetGroup = hasManualLog ? group.filter((i) => !i.manualLogged) : group;
+          const tWithoutDeliv = targetGroup.filter((i) => !i.hasDeliv).length;
+          const tReprice = targetGroup.filter((i) => i.priceAction === ACTION_REPRICE).length;
+          const tExtend = targetGroup.filter((i) => i.priceAction === ACTION_EXTEND_OR_REPRICE).length;
+          const tPending = targetGroup.filter((i) => i.priceAction === ACTION_PENDING).length;
+
+          if (hasManualLog && manualLoggedCnt > 0) {
+            piStatus = "未發PI（部分已發人工PI）";
+            manualMatchStatus = `部分已發（已發 ${manualLoggedCnt} / 未發 ${manualUnloggedCnt}）`;
+          } else {
+            piStatus = "未發PI";
+            manualMatchStatus = hasManualLog ? "未登錄" : "未比對";
+          }
+
+          if (withoutDeliv > 0) detailStatus = withDeliv === 0 ? "全部無交期" : "部分有交期";
+          else detailStatus = "停發日起回覆(全有交期)";
+
           const blockReasons = [];
-          if (withoutDeliv > 0) blockReasons.push(`缺交期 ${withoutDeliv} 項`);
-          if (repriceCnt > 0) blockReasons.push(`需改新價 ${repriceCnt} 項`);
-          if (extendCnt > 0) blockReasons.push(`需延長報價效期 ${extendCnt} 項`);
-          if (pendingPriceCnt > 0 && withoutDeliv === 0) blockReasons.push(`待查報價效期 ${pendingPriceCnt} 項`);
+          if (tWithoutDeliv > 0) blockReasons.push(`缺交期 ${tWithoutDeliv} 項`);
+          if (tReprice > 0) blockReasons.push(`需改新價 ${tReprice} 項`);
+          if (tExtend > 0) blockReasons.push(`需延長報價效期 ${tExtend} 項`);
+          if (tPending > 0 && tWithoutDeliv === 0) blockReasons.push(`待查報價效期 ${tPending} 項`);
+
           if (blockReasons.length > 0) {
             canSendPi = RELEASE_BLOCKED;
             blockReason = blockReasons.join("；");
@@ -995,14 +1181,15 @@
         }
 
         const riskNotes = [];
+        if (hasManualLog && !isAutoPi && manualLoggedCnt > 0 && manualUnloggedCnt > 0) {
+          riskNotes.push(`紀錄表已發 ${manualLoggedCnt} 項，尚餘 ${manualUnloggedCnt} 項未發`);
+        }
         if (detailStatus === "部分有交期" && hasLaterAddedMissing) {
           riskNotes.push("含事後新增/拆單子項缺交期，建議確認原單是否曾發PI");
         } else if (detailStatus === "停發日起回覆(全有交期)" && stopDate && minResp && minResp < stopDate) {
           riskNotes.push(`部分項次早於 ${stopDate} 已回覆、其餘於 ${stopDate}(含)後才回覆，建議確認原單是否曾發PI`);
         }
-        if (unfixedCnt > 0) {
-          riskNotes.push(`有 ${unfixedCnt} 項已押交期但 Fix 未鎖定`);
-        }
+        if (unfixedCnt > 0) riskNotes.push(`有 ${unfixedCnt} 項已押交期但 Fix 未鎖定`);
         if (repriceCnt > 0 || extendCnt > 0) {
           riskNotes.push(`含改價/延長效期項目（改新價 ${repriceCnt}、延長效期 ${extendCnt}）`);
         }
@@ -1012,6 +1199,8 @@
           canSendPi,
           blockReason,
           piStatus,
+          manualMatchStatus,
+          latestManualSentDate,
           detailStatus,
           orderPriceAction,
           rbu: group[0].rbu,
@@ -1023,11 +1212,14 @@
           withDeliv,
           withoutDeliv,
           afterStopCnt,
+          manualLoggedCnt: (hasManualLog && !isAutoPi) ? manualLoggedCnt : 0,
+          manualUnloggedCnt: (hasManualLog && !isAutoPi) ? manualUnloggedCnt : (isAutoPi ? 0 : totalItems),
           repriceCnt,
           extendCnt,
           pendingPriceCnt,
           appliedNewCnt,
           missingItems: sortItemIds(missingItems).join(", "),
+          manualUnloggedItems: (hasManualLog && !isAutoPi) ? sortItemIds(manualUnloggedItems).join(", ") : "",
           afterStopItems: sortItemIds(afterStopItems).join(", "),
           priceActionItems: sortItemIds(priceActionItems).join(", "),
           totalNetValue: Math.round(totalNetValue * 100) / 100,
@@ -1037,13 +1229,21 @@
         });
       }
 
-      const releaseRank = { [RELEASE_CAN_SEND]: 0, [RELEASE_BLOCKED]: 1, [RELEASE_ALREADY_SENT]: 2 };
-      const detailRank = { "停發日起回覆(全有交期)": 0, "部分有交期": 1, "全部無交期": 2, "全部有交期": 3 };
-      orderSummary.sort((a, b) => (releaseRank[a.canSendPi] - releaseRank[b.canSendPi]) || (detailRank[a.detailStatus] - detailRank[b.detailStatus]) || a.orderId.localeCompare(b.orderId));
+      const releaseRank = { [RELEASE_CAN_SEND]: 0, [RELEASE_BLOCKED]: 1, [RELEASE_MANUAL_SENT]: 2, [RELEASE_ALREADY_SENT]: 3 };
+      const detailRank = { "停發日起回覆(全有交期)": 0, "部分有交期": 1, "全部無交期": 2, "已發人工PI（紀錄表全項核銷）": 3, "全部有交期(Auto PI)": 4 };
+      orderSummary.sort(
+        (a, b) => (releaseRank[a.canSendPi] - releaseRank[b.canSendPi]) || (detailRank[a.detailStatus] - detailRank[b.detailStatus]) || a.orderId.localeCompare(b.orderId)
+      );
 
       const orderLookup = new Map(orderSummary.map((o) => [o.orderId, o]));
       const detailRows = validRows.map((rec) => {
         const o = orderLookup.get(rec.orderId);
+        let itemManualStatus = "未比對";
+        if (hasManualLog) {
+          itemManualStatus = o.canSendPi === RELEASE_ALREADY_SENT
+            ? "Auto PI"
+            : (rec.manualLogged ? "已發人工PI" : "尚未發送");
+        }
         return {
           ...rec.raw,
           "本項調價處置": rec.priceAction,
@@ -1053,6 +1253,7 @@
           "是否可發PI": o.canSendPi,
           "不可發PI原因": o.blockReason,
           "整張訂單PI狀態": o.piStatus,
+          "人工PI紀錄比對": o.manualMatchStatus,
           "PI判斷分類": o.detailStatus,
           "訂單調價處置": o.orderPriceAction,
           "訂單總項數": o.totalItems,
@@ -1061,6 +1262,8 @@
           "Fix未鎖定項數": o.unfixedCnt,
           "本項有無交期": rec.hasDeliv ? "有交期" : "無交期",
           "本項是否停發日起回覆": rec.afterStop ? "是" : "否",
+          "本項人工PI核銷": itemManualStatus,
+          "人工PI發送日期": hasManualLog ? rec.manualSentDate : "",
           "Fix鎖定狀態": rec.hasFix ? "已鎖定(X)" : (rec.hasDeliv ? "有交期但未鎖定" : "無交期"),
         };
       });
@@ -1076,18 +1279,22 @@
         .filter((r) => [ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE, ACTION_PENDING].includes(r["本項調價處置"]))
         .sort((a, b) => (actionRank[a["本項調價處置"]] - actionRank[b["本項調價處置"]]) || String(a[cfg.orderCol]).localeCompare(String(b[cfg.orderCol])));
 
-      const unissuedOrders = orderSummary.filter((o) => o.piStatus === "未發PI");
+      const unissuedOrders = orderSummary.filter((o) => o.canSendPi === RELEASE_CAN_SEND || o.canSendPi === RELEASE_BLOCKED);
       const canSendOrders = orderSummary.filter((o) => o.canSendPi === RELEASE_CAN_SEND);
       const blockedOrders = orderSummary.filter((o) => o.canSendPi === RELEASE_BLOCKED);
+      const manualSentOrders = orderSummary.filter((o) => o.canSendPi === RELEASE_MANUAL_SENT);
       const unfixedOrders = orderSummary.filter((o) => o.unfixedCnt > 0);
-      const missingLineItems = detailRows.filter((r) => r["本項有無交期"] === "無交期");
-      const afterStopLineItems = detailRows.filter((r) => r["本項是否停發日起回覆"] === "是");
-      const triggerLineItems = detailRows.filter(
-        (r) => r["本項有無交期"] === "無交期" || r["本項是否停發日起回覆"] === "是"
+      const pendingSendItems = detailRows.filter(
+        (r) => (r["是否可發PI"] === RELEASE_CAN_SEND || r["是否可發PI"] === RELEASE_BLOCKED) && r["本項人工PI核銷"] !== "已發人工PI"
       );
 
       const stats = {
         sheetName,
+        manualLogFile: manualLogIndex ? manualLogIndex.fileName : null,
+        manualLogSheet: manualLogIndex ? manualLogIndex.sheetName : null,
+        manualLogOrderCol: manualLogIndex ? manualLogIndex.orderCol : null,
+        manualLogItemCol: manualLogIndex ? manualLogIndex.itemCol : null,
+        manualLogEntries: manualLogIndex ? manualLogIndex.validEntries : 0,
         autoPiStopDate: stopDate || null,
         effectiveDate: effDate,
         newPriceDate,
@@ -1098,15 +1305,15 @@
         totalOrders: orderSummary.length,
         canSendPiOrders: canSendOrders.length,
         blockedPiOrders: blockedOrders.length,
-        issuedOrders: orderSummary.length - unissuedOrders.length,
+        manualSentOrders: manualSentOrders.length,
+        partialManualSentOrders: orderSummary.filter((o) => o.piStatus === "未發PI（部分已發人工PI）").length,
+        issuedOrders: orderSummary.filter((o) => o.canSendPi === RELEASE_ALREADY_SENT).length,
         unissuedOrders: unissuedOrders.length,
-        allMissingOrders: orderSummary.filter((o) => o.detailStatus === "全部無交期").length,
-        partialMissingOrders: orderSummary.filter((o) => o.detailStatus === "部分有交期").length,
-        afterStopDateOrders: orderSummary.filter((o) => o.detailStatus === "停發日起回覆(全有交期)").length,
-        issuedLineItems: detailRows.filter((r) => r["整張訂單PI狀態"] === "已發PI").length,
-        unissuedLineItems: detailRows.filter((r) => r["整張訂單PI狀態"] === "未發PI").length,
-        missingDelivLineItems: missingLineItems.length,
-        afterStopLineItems: afterStopLineItems.length,
+        issuedLineItems: detailRows.filter((r) => r["是否可發PI"] === RELEASE_ALREADY_SENT).length,
+        manualSentLineItems: detailRows.filter((r) => r["本項人工PI核銷"] === "已發人工PI").length,
+        unissuedLineItems: detailRows.filter((r) => r["是否可發PI"] === RELEASE_CAN_SEND || r["是否可發PI"] === RELEASE_BLOCKED).length,
+        missingDelivLineItems: detailRows.filter((r) => r["本項有無交期"] === "無交期").length,
+        afterStopLineItems: detailRows.filter((r) => r["本項是否停發日起回覆"] === "是").length,
         unfixedOrders: unfixedOrders.length,
         unfixedLineItems: detailRows.filter((r) => r["Fix鎖定狀態"] === "有交期但未鎖定").length,
         repriceItems: detailRows.filter((r) => r["本項調價處置"] === ACTION_REPRICE).length,
@@ -1129,16 +1336,16 @@
         unissuedOrders,
         canSendOrders,
         blockedOrders,
+        manualSentOrders,
         unfixedOrders,
         priceActionRows,
-        missingLineItems,
-        triggerLineItems,
+        pendingSendItems,
         detailRows,
       };
     }
 
     // =========================================================================
-    // 4. 標準多工作表 .xlsx 匯出引擎
+    // 4. 標準 5 工作表 .xlsx 匯出引擎
     // =========================================================================
     function xmlEscape(val) {
       return String(val ?? "")
@@ -1159,16 +1366,13 @@
         "<sheetData>",
       ];
 
-      // Header row (style 1)
       let headerXml = '<row r="1">';
       for (let c = 0; c < columns.length; c++) {
-        const ref = `${indexToColLetters(c)}1`;
-        headerXml += `<c r="${ref}" s="1" t="inlineStr"><is><t>${xmlEscape(columns[c])}</t></is></c>`;
+        headerXml += `<c r="${indexToColLetters(c)}1" s="1" t="inlineStr"><is><t>${xmlEscape(columns[c])}</t></is></c>`;
       }
       headerXml += "</row>";
       lines.push(headerXml);
 
-      // Data rows
       for (let r = 0; r < rows.length; r++) {
         const rowNum = r + 2;
         let rowXml = `<row r="${rowNum}">`;
@@ -1180,7 +1384,7 @@
           let style = 0;
           if (c === statusColIdx) {
             if (val === "未發PI" || val === RELEASE_BLOCKED) style = 2;
-            else if (val === "已發PI" || val === RELEASE_ALREADY_SENT) style = 3;
+            else if (val === RELEASE_ALREADY_SENT || val === RELEASE_MANUAL_SENT) style = 3;
             else if (val === RELEASE_CAN_SEND) style = 4;
           }
           if (typeof val === "number" && isFinite(val)) {
@@ -1206,13 +1410,14 @@
       const s = analysis.stats;
       const summaryCols = ["指標分類", "項目", "數量", "說明"];
       const summaryRows = [
-        ["檔案資訊", "來源檔案", sourceFileName, `工作表：${s.sheetName}（排除非訂單列 ${s.excludedRows} 筆）`],
-        ["規則參數", "停止自動發PI起日", s.autoPiStopDate || "未啟用", "Response Date >= 此日期（含當日）判定為未發PI"],
-        ["規則參數", "價格公告日（MAT/MEU統一）", s.effectiveDate, `新價生效日 ${s.newPriceDate} / 舊價交期 <= ${s.cutoffShipDate} / 報價安全效期 >= ${s.quoteSafeDate}`],
-        ["PI放行結論", "可發PI（立即放行）", s.canSendPiOrders, "未發PI、全部有交期且整張單皆免改價"],
-        ["PI放行結論", "不可發PI（攔截待處理）", s.blockedPiOrders, "尚有缺交期，或含需改新價／延長報價效期項次"],
-        ["PI放行結論", "已發PI（無須再發）", s.issuedOrders, "全部有交期且回覆日早於停發日"],
-        ["人工PI｜訂單", "有效訂單總數", s.totalOrders, `共 ${s.validLineItems} 筆 Line item；未發合計 ${s.unissuedOrders} 張`],
+        ["檔案資訊", "來源 Backlog 檔", sourceFileName, `工作表：${s.sheetName}（排除非訂單列 ${s.excludedRows} 筆）`],
+        ["檔案資訊", "人工PI 紀錄表", s.manualLogFile || "未上傳", s.manualLogFile ? `工作表：${s.manualLogSheet}，${s.manualLogEntries} 筆` : "僅依停發日規則判斷"],
+        ["規則參數", "停發自動PI / 價格公告日", `${s.autoPiStopDate || "未啟用"} / ${s.effectiveDate}`, `新價生效 ${s.newPriceDate} / 舊價交期 <= ${s.cutoffShipDate} / 報價安全效期 >= ${s.quoteSafeDate}`],
+        ["PI放行結論", "可發PI（立即放行）", s.canSendPiOrders, "未發項交期已齊且全免改價"],
+        ["PI放行結論", "不可發PI（攔截待處理）", s.blockedPiOrders, "未發項尚缺交期或含改價／延長效期項"],
+        ["PI放行結論", "已發人工PI（無須再發）", s.manualSentOrders, `紀錄表全項核銷（共 ${s.manualSentLineItems} 筆明細已登記；另 ${s.partialManualSentOrders} 張部分已發）`],
+        ["PI放行結論", "已發Auto PI（無須再發）", s.issuedOrders, "停發日前全有交期（系統自動發送）"],
+        ["人工PI｜訂單", "有效訂單總數", s.totalOrders, `共 ${s.validLineItems} 筆 Line item`],
         ["2027調價｜明細", "需改新價（無報價單）", s.repriceItems, `涉及 ${s.repriceOrders} 張訂單｜Pricing Date < ${s.newPriceDate}`],
         ["2027調價｜明細", "需延長報價效期 / 改新價（有報價單）", s.extendQuoteItems, `涉及 ${s.extendQuoteOrders} 張訂單｜效期 < ${s.quoteSafeDate} 且交期 > ${s.cutoffShipDate}`],
         ["2027調價｜明細", "待回單 / 待查效期", s.pendingPriceItems, `涉及 ${s.pendingPriceOrders} 張訂單`],
@@ -1222,22 +1427,25 @@
       ];
 
       const orderCols = [
-        analysis.orderCol, "是否可發PI", "不可發PI原因", "整張訂單PI狀態", "PI判斷分類", "訂單調價處置", "區域(RBU)",
-        "客戶名稱", "PO No.", "訂單建立日", "最新回覆日", "訂單總項數", "有交期項數", "缺交期項數", "停發日起回覆項數",
+        analysis.orderCol, "是否可發PI", "不可發PI原因", "整張訂單PI狀態", "人工PI紀錄比對", "最新人工PI發送日",
+        "PI判斷分類", "訂單調價處置", "區域(RBU)", "客戶名稱", "PO No.", "訂單建立日", "最新回覆日",
+        "訂單總項數", "有交期項數", "缺交期項數", "停發日起回覆項數", "人工PI已發項數", "人工PI未發項數",
         "需改新價項數", "需延長效期項數", "待回單/查效期項數", "已套用新價項數",
-        "缺交期Item編號", "停發日起回覆Item編號", "需改價/延長效期Item",
+        "缺交期Item編號", "人工PI未發Item", "停發日起回覆Item編號", "需改價/延長效期Item",
         "訂單總金額", "幣別", "Fix未鎖定項數", "風險備註",
       ];
       const mapOrderRow = (o) => [
-        o.orderId, o.canSendPi, o.blockReason, o.piStatus, o.detailStatus, o.orderPriceAction, o.rbu,
-        o.soldTo, o.poNo, o.headerCreate, o.maxResp, o.totalItems, o.withDeliv, o.withoutDeliv, o.afterStopCnt,
+        o.orderId, o.canSendPi, o.blockReason, o.piStatus, o.manualMatchStatus, o.latestManualSentDate,
+        o.detailStatus, o.orderPriceAction, o.rbu, o.soldTo, o.poNo, o.headerCreate, o.maxResp,
+        o.totalItems, o.withDeliv, o.withoutDeliv, o.afterStopCnt, o.manualLoggedCnt, o.manualUnloggedCnt,
         o.repriceCnt, o.extendCnt, o.pendingPriceCnt, o.appliedNewCnt,
-        o.missingItems, o.afterStopItems, o.priceActionItems,
+        o.missingItems, o.manualUnloggedItems, o.afterStopItems, o.priceActionItems,
         o.totalNetValue, o.curr, o.unfixedCnt, o.riskNotes,
       ];
 
       const priceActionCols = [
-        "是否可發PI", "不可發PI原因", "本項調價處置", "調價規則明細", "整張訂單PI狀態", "區域(RBU)", analysis.orderCol, "Item",
+        "是否可發PI", "不可發PI原因", "本項人工PI核銷", "人工PI發送日期",
+        "本項調價處置", "調價規則明細", "整張訂單PI狀態", "區域(RBU)", analysis.orderCol, "Item",
         "Sold-to Name(F)", "PO No.", "Model", "Order Quantity", "Net value", "Curr.",
         "是否專案報價", "CRM Quotation", "Quotation Valid to",
         "Header create date", "Pricing Date", "Need by date", analysis.delivCol, analysis.respCol,
@@ -1246,9 +1454,9 @@
 
       const extraDetailCols = [
         "本項調價處置", "調價規則明細", "是否專案報價", "區域(RBU)",
-        "是否可發PI", "不可發PI原因", "整張訂單PI狀態", "PI判斷分類", "訂單調價處置",
-        "訂單總項數", "缺交期項數", "停發日起回覆項數",
-        "Fix未鎖定項數", "本項有無交期", "本項是否停發日起回覆", "Fix鎖定狀態",
+        "是否可發PI", "不可發PI原因", "整張訂單PI狀態", "人工PI紀錄比對", "PI判斷分類", "訂單調價處置",
+        "訂單總項數", "缺交期項數", "停發日起回覆項數", "Fix未鎖定項數",
+        "本項有無交期", "本項是否停發日起回覆", "本項人工PI核銷", "人工PI發送日期", "Fix鎖定狀態",
       ];
       const detailCols = [...analysis.headers, ...extraDetailCols];
       const detailMatrix = analysis.detailRows.map((r) => detailCols.map((col) => r[col] ?? ""));
@@ -1338,12 +1546,25 @@
     // =========================================================================
     let currentParsed = null;
     let currentFileName = "";
+    let currentLogSheets = null;
+    let currentLogFileName = "";
     let currentAnalysis = null;
     let activeTab = "canSend";
 
     const els = {
       dropzone: document.getElementById("dropzone"),
       fileInput: document.getElementById("fileInput"),
+      backlogZoneTitle: document.getElementById("backlogZoneTitle"),
+      backlogZoneHint: document.getElementById("backlogZoneHint"),
+      logDropzone: document.getElementById("logDropzone"),
+      logFileInput: document.getElementById("logFileInput"),
+      logZoneTitle: document.getElementById("logZoneTitle"),
+      logZoneHint: document.getElementById("logZoneHint"),
+      logMappingBar: document.getElementById("logMappingBar"),
+      logSheetSelect: document.getElementById("logSheetSelect"),
+      logOrderColSelect: document.getElementById("logOrderColSelect"),
+      logItemColSelect: document.getElementById("logItemColSelect"),
+      clearLogBtn: document.getElementById("clearLogBtn"),
       stopDate: document.getElementById("stopDateInput"),
       effDate: document.getElementById("effDateInput"),
       newPriceDate: document.getElementById("newPriceDateInput"),
@@ -1362,16 +1583,16 @@
       kpiCanSendSub: document.getElementById("kpiCanSendSub"),
       kpiBlocked: document.getElementById("kpiBlocked"),
       kpiBlockedSub: document.getElementById("kpiBlockedSub"),
+      kpiManualSent: document.getElementById("kpiManualSent"),
+      kpiManualSentSub: document.getElementById("kpiManualSentSub"),
       kpiIssued: document.getElementById("kpiIssued"),
       kpiIssuedSub: document.getElementById("kpiIssuedSub"),
       kpiReprice: document.getElementById("kpiReprice"),
       kpiRepriceSub: document.getElementById("kpiRepriceSub"),
       kpiExtend: document.getElementById("kpiExtend"),
       kpiExtendSub: document.getElementById("kpiExtendSub"),
-      kpiPendingPrice: document.getElementById("kpiPendingPrice"),
-      kpiPendingPriceSub: document.getElementById("kpiPendingPriceSub"),
       searchInput: document.getElementById("searchInput"),
-      copyUnissuedBtn: document.getElementById("copyUnissuedBtn"),
+      copyCanSendBtn: document.getElementById("copyCanSendBtn"),
       exportXlsxBtn: document.getElementById("exportXlsxBtn"),
       tableHead: document.querySelector("#resultTable thead"),
       tableBody: document.querySelector("#resultTable tbody"),
@@ -1401,22 +1622,54 @@
       return Number(v || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    function populateLogColumnSelects(sheetName) {
+      if (!currentLogSheets) return;
+      const sh = currentLogSheets.find((s) => s.sheetName === sheetName) || currentLogSheets[0];
+      const cols = sh.headers;
+      const autoO = autoDetectColumn(cols, MANUAL_ORDER_CANDIDATES) || cols[0] || "";
+      const autoI = autoDetectColumn(cols, MANUAL_ITEM_CANDIDATES) || "__WHOLE_ORDER__";
+
+      els.logOrderColSelect.innerHTML = cols
+        .map((c) => `<option value="${escapeHtml(c)}" ${c === autoO ? "selected" : ""}>${escapeHtml(c)}</option>`)
+        .join("");
+
+      const itemOpts = [
+        `<option value="__WHOLE_ORDER__" ${autoI === "__WHOLE_ORDER__" ? "selected" : ""}>(整張訂單比對，不看項次)</option>`,
+        ...cols.map((c) => `<option value="${escapeHtml(c)}" ${c === autoI ? "selected" : ""}>${escapeHtml(c)}</option>`),
+      ];
+      els.logItemColSelect.innerHTML = itemOpts.join("");
+    }
+
     function runAnalysis() {
       if (!currentParsed) return;
       showError("");
       try {
-        currentAnalysis = analyzeData(currentParsed, {
-          stopDate: els.stopDate.value.trim(),
-          effDate: els.effDate.value.trim(),
-          newPriceDate: els.newPriceDate.value.trim(),
-          cutoffShipDate: els.cutoffShipDate.value.trim(),
-          quoteSafeDate: els.quoteSafeDate.value.trim(),
-          orderCol: els.orderCol.value.trim(),
-          delivCol: els.delivCol.value.trim(),
-          respCol: els.respCol.value.trim(),
-          itemCol: els.itemCol.value.trim(),
-          fixCol: els.fixCol.value.trim(),
-        });
+        let manualLogIndex = null;
+        if (currentLogSheets) {
+          manualLogIndex = buildManualPiLogIndex(currentLogSheets, {
+            fileName: currentLogFileName,
+            sheetName: els.logSheetSelect.value,
+            orderCol: els.logOrderColSelect.value,
+            itemCol: els.logItemColSelect.value,
+          });
+          els.logZoneHint.textContent = `工作表：${manualLogIndex.sheetName}｜欄位：${manualLogIndex.orderCol} + ${manualLogIndex.itemCol || "整張訂單"}（共 ${manualLogIndex.validEntries} 筆）`;
+        }
+        currentAnalysis = analyzeData(
+          currentParsed,
+          {
+            stopDate: els.stopDate.value.trim(),
+            effDate: els.effDate.value.trim(),
+            newPriceDate: els.newPriceDate.value.trim(),
+            cutoffShipDate: els.cutoffShipDate.value.trim(),
+            quoteSafeDate: els.quoteSafeDate.value.trim(),
+            orderCol: els.orderCol.value.trim(),
+            delivCol: els.delivCol.value.trim(),
+            respCol: els.respCol.value.trim(),
+            itemCol: els.itemCol.value.trim(),
+            fixCol: els.fixCol.value.trim(),
+          },
+          manualLogIndex
+        );
         renderSummary();
         renderTable();
         els.resultSection.classList.remove("hidden");
@@ -1428,26 +1681,27 @@
 
     function renderSummary() {
       const s = currentAnalysis.stats;
+      const logPart = s.manualLogFile
+        ? `<span><strong>人工PI紀錄表：</strong>${escapeHtml(s.manualLogFile)}（${escapeHtml(s.manualLogSheet)}，${s.manualLogEntries} 筆）</span>`
+        : `<span><strong>人工PI紀錄表：</strong>未上傳</span>`;
       els.metaStrip.innerHTML = `
-        <span><strong>檔案：</strong>${escapeHtml(currentFileName)}</span>
-        <span><strong>工作表：</strong>${escapeHtml(s.sheetName)}</span>
+        <span><strong>Backlog：</strong>${escapeHtml(currentFileName)}（${escapeHtml(s.sheetName)}）</span>
+        ${logPart}
         <span><strong>有效訂單：</strong>${s.totalOrders.toLocaleString()} 張（${s.validLineItems.toLocaleString()} 筆明細）</span>
-        <span><strong>停止自動發PI起日：</strong>${escapeHtml(s.autoPiStopDate || "未啟用")}</span>
-        <span><strong>價格公告日：</strong>${escapeHtml(s.effectiveDate)}</span>
-        <span><strong>已排除非訂單列：</strong>${s.excludedRows} 筆</span>
+        <span><strong>排除非訂單列：</strong>${s.excludedRows} 筆</span>
       `;
       els.kpiCanSend.textContent = `${s.canSendPiOrders.toLocaleString()} 張`;
-      els.kpiCanSendSub.textContent = "未發PI、交期已齊且整張單皆免改價";
+      els.kpiCanSendSub.textContent = "未發項交期已齊且全免改價";
       els.kpiBlocked.textContent = `${s.blockedPiOrders.toLocaleString()} 張`;
-      els.kpiBlockedSub.textContent = `缺交期或含改價／延長效期項（未發合計 ${s.unissuedOrders} 張）`;
+      els.kpiBlockedSub.textContent = `含 ${s.partialManualSentOrders} 張部分已發人工PI`;
+      els.kpiManualSent.textContent = `${s.manualSentOrders.toLocaleString()} 張`;
+      els.kpiManualSentSub.textContent = `共 ${s.manualSentLineItems.toLocaleString()} 筆明細已核銷`;
       els.kpiIssued.textContent = `${s.issuedOrders.toLocaleString()} 張`;
       els.kpiIssuedSub.textContent = `共 ${s.issuedLineItems.toLocaleString()} 筆明細`;
       els.kpiReprice.textContent = `${s.repriceItems.toLocaleString()} 筆`;
       els.kpiRepriceSub.textContent = `涉及 ${s.repriceOrders} 張訂單`;
       els.kpiExtend.textContent = `${s.extendQuoteItems.toLocaleString()} 筆`;
-      els.kpiExtendSub.textContent = `涉及 ${s.extendQuoteOrders} 張訂單`;
-      els.kpiPendingPrice.textContent = `${s.pendingPriceItems.toLocaleString()} 筆`;
-      els.kpiPendingPriceSub.textContent = `涉及 ${s.pendingPriceOrders} 張訂單｜已套用新價 ${s.appliedNewPriceItems} 筆`;
+      els.kpiExtendSub.textContent = `涉及 ${s.extendQuoteOrders} 張訂單｜待確認 ${s.pendingPriceItems} 筆`;
     }
 
     function releasePillClass(status) {
@@ -1469,20 +1723,21 @@
 
       if (activeTab === "priceAction") {
         const cols = [
-          "是否可發PI", "不可發PI原因", "本項調價處置", "調價規則明細", currentAnalysis.orderCol, "Item",
-          "Sold-to Name(F)", "Model", "CRM Quotation", "Quotation Valid to",
-          "Header create date", "Pricing Date", "Need by date", currentAnalysis.delivCol,
+          "是否可發PI", "不可發PI原因", "本項人工PI核銷", "本項調價處置", "調價規則明細",
+          currentAnalysis.orderCol, "Item", "Sold-to Name(F)", "Model",
+          "CRM Quotation", "Quotation Valid to", "Pricing Date", "Need by date", currentAnalysis.delivCol,
         ];
         els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
         const rows = currentAnalysis.priceActionRows.filter((r) => {
           if (!kw) return true;
-          return [r[currentAnalysis.orderCol], r["是否可發PI"], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["CRM Quotation"], r["本項調價處置"], r["調價規則明細"]]
+          return [r[currentAnalysis.orderCol], r["是否可發PI"], r["本項人工PI核銷"], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["CRM Quotation"], r["本項調價處置"], r["調價規則明細"]]
             .some((v) => String(v ?? "").toLowerCase().includes(kw));
         });
         els.tableBody.innerHTML = rows.length
           ? rows.map((r) => `<tr>
               <td><span class="pill ${releasePillClass(r["是否可發PI"])}">${escapeHtml(r["是否可發PI"])}</span></td>
               <td class="wrap">${escapeHtml(r["不可發PI原因"])}</td>
+              <td>${escapeHtml(r["本項人工PI核銷"])}</td>
               <td><span class="pill ${pricePillClass(r["本項調價處置"])}">${escapeHtml(r["本項調價處置"])}</span></td>
               <td class="wrap">${escapeHtml(r["調價規則明細"])}</td>
               <td><strong>${escapeHtml(r[currentAnalysis.orderCol])}</strong></td>
@@ -1491,7 +1746,6 @@
               <td>${escapeHtml(r["Model"])}</td>
               <td>${escapeHtml(r["CRM Quotation"])}</td>
               <td>${escapeHtml(r["Quotation Valid to"])}</td>
-              <td>${escapeHtml(r["Header create date"])}</td>
               <td>${escapeHtml(r["Pricing Date"])}</td>
               <td>${escapeHtml(r["Need by date"])}</td>
               <td>${escapeHtml(r[currentAnalysis.delivCol])}</td>
@@ -1502,13 +1756,14 @@
 
       if (activeTab === "missingItems") {
         const cols = [
-          currentAnalysis.orderCol, "Item", "是否可發PI", "不可發PI原因", "Sold-to Name(F)", "Model",
-          "Order Quantity", "Net value", currentAnalysis.delivCol, currentAnalysis.respCol, "PI判斷分類", "本項調價處置",
+          currentAnalysis.orderCol, "Item", "是否可發PI", "不可發PI原因", "本項人工PI核銷",
+          "Sold-to Name(F)", "Model", "Order Quantity", "Net value",
+          currentAnalysis.delivCol, currentAnalysis.respCol, "本項調價處置",
         ];
         els.tableHead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
-        const rows = currentAnalysis.triggerLineItems.filter((r) => {
+        const rows = currentAnalysis.pendingSendItems.filter((r) => {
           if (!kw) return true;
-          return [r[currentAnalysis.orderCol], r["是否可發PI"], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["PI判斷分類"], r["本項調價處置"]]
+          return [r[currentAnalysis.orderCol], r["是否可發PI"], r["Sold-to Name(F)"], r["PO No."], r["Model"], r["本項調價處置"]]
             .some((v) => String(v ?? "").toLowerCase().includes(kw));
         });
         els.tableBody.innerHTML = rows.length
@@ -1517,13 +1772,13 @@
               <td>${escapeHtml(r["Item"])}</td>
               <td><span class="pill ${releasePillClass(r["是否可發PI"])}">${escapeHtml(r["是否可發PI"])}</span></td>
               <td class="wrap">${escapeHtml(r["不可發PI原因"])}</td>
+              <td>${escapeHtml(r["本項人工PI核銷"])}</td>
               <td class="wrap">${escapeHtml(r["Sold-to Name(F)"])}</td>
               <td>${escapeHtml(r["Model"])}</td>
               <td class="num">${escapeHtml(r["Order Quantity"])}</td>
               <td class="num">${formatMoney(r["Net value"])}</td>
               <td>${escapeHtml(r[currentAnalysis.delivCol])}</td>
               <td>${escapeHtml(r[currentAnalysis.respCol])}</td>
-              <td><span class="pill pill-unissued">${escapeHtml(r["PI判斷分類"])}</span></td>
               <td><span class="pill ${pricePillClass(r["本項調價處置"])}">${escapeHtml(r["本項調價處置"])}</span></td>
             </tr>`).join("")
           : `<tr><td colspan="${cols.length}" style="text-align:center;color:#5b6777;padding:24px;">查無符合條件的資料</td></tr>`;
@@ -1534,44 +1789,45 @@
         ? currentAnalysis.canSendOrders
         : activeTab === "blocked"
           ? currentAnalysis.blockedOrders
-          : currentAnalysis.orderSummary;
+          : activeTab === "manualSent"
+            ? currentAnalysis.manualSentOrders
+            : currentAnalysis.orderSummary;
 
       const filtered = source.filter((o) => {
         if (!kw) return true;
-        return [o.orderId, o.canSendPi, o.blockReason, o.soldTo, o.poNo, o.detailStatus, o.orderPriceAction, o.riskNotes]
+        return [o.orderId, o.canSendPi, o.blockReason, o.manualMatchStatus, o.soldTo, o.poNo, o.orderPriceAction, o.riskNotes]
           .some((v) => String(v ?? "").toLowerCase().includes(kw));
       });
 
       const headers = [
-        currentAnalysis.orderCol, "是否可發PI", "不可發PI原因", "訂單調價處置", "客戶名稱", "訂單建立日", "最新回覆日",
-        "總項數", "缺交期", "改新價項", "延長效期項", "訂單總金額", "風險備註",
+        currentAnalysis.orderCol, "是否可發PI", "不可發PI原因", "人工PI紀錄比對", "最新人工PI發送日",
+        "訂單調價處置", "客戶名稱", "最新回覆日", "總項數", "已發項", "未發項", "人工PI未發Item", "訂單總金額", "風險備註",
       ];
       els.tableHead.innerHTML = `<tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>`;
       els.tableBody.innerHTML = filtered.length
-        ? filtered.map((o) => {
-            return `<tr>
-              <td><strong>${escapeHtml(o.orderId)}</strong></td>
-              <td><span class="pill ${releasePillClass(o.canSendPi)}">${escapeHtml(o.canSendPi)}</span></td>
-              <td class="wrap">${escapeHtml(o.blockReason)}</td>
-              <td><span class="pill ${pricePillClass(o.orderPriceAction)}">${escapeHtml(o.orderPriceAction)}</span></td>
-              <td class="wrap">${escapeHtml(o.soldTo)}</td>
-              <td>${escapeHtml(o.headerCreate)}</td>
-              <td>${escapeHtml(o.maxResp)}</td>
-              <td class="num">${o.totalItems}</td>
-              <td class="num">${o.withoutDeliv}</td>
-              <td class="num">${o.repriceCnt}</td>
-              <td class="num">${o.extendCnt}</td>
-              <td class="num">${formatMoney(o.totalNetValue)} ${escapeHtml(o.curr)}</td>
-              <td class="wrap">${escapeHtml(o.riskNotes)}</td>
-            </tr>`;
-          }).join("")
+        ? filtered.map((o) => `<tr>
+            <td><strong>${escapeHtml(o.orderId)}</strong></td>
+            <td><span class="pill ${releasePillClass(o.canSendPi)}">${escapeHtml(o.canSendPi)}</span></td>
+            <td class="wrap">${escapeHtml(o.blockReason)}</td>
+            <td>${escapeHtml(o.manualMatchStatus)}</td>
+            <td>${escapeHtml(o.latestManualSentDate)}</td>
+            <td><span class="pill ${pricePillClass(o.orderPriceAction)}">${escapeHtml(o.orderPriceAction)}</span></td>
+            <td class="wrap">${escapeHtml(o.soldTo)}</td>
+            <td>${escapeHtml(o.maxResp)}</td>
+            <td class="num">${o.totalItems}</td>
+            <td class="num">${o.manualLoggedCnt}</td>
+            <td class="num">${o.manualUnloggedCnt}</td>
+            <td class="wrap">${escapeHtml(o.manualUnloggedItems)}</td>
+            <td class="num">${formatMoney(o.totalNetValue)} ${escapeHtml(o.curr)}</td>
+            <td class="wrap">${escapeHtml(o.riskNotes)}</td>
+          </tr>`).join("")
         : `<tr><td colspan="${headers.length}" style="text-align:center;color:#5b6777;padding:24px;">查無符合條件的資料</td></tr>`;
     }
 
-    async function handleFile(file) {
+    async function handleBacklogFile(file) {
       if (!file) return;
       if (!file.name.toLowerCase().endsWith(".xlsx")) {
-        showError("請上傳 .xlsx 格式的 Excel 檔案。");
+        showError("請上傳 .xlsx 格式的 Backlog Excel 檔案。");
         return;
       }
       showError("");
@@ -1579,22 +1835,74 @@
       try {
         const buf = await file.arrayBuffer();
         currentParsed = await parseXlsx(buf);
+        els.dropzone.classList.add("loaded");
+        els.backlogZoneTitle.textContent = `1. 已載入 Backlog：${file.name}`;
+        els.backlogZoneHint.textContent = `工作表：${currentParsed.sheetName}（共 ${currentParsed.rows.length} 列）`;
         els.recalcBtn.disabled = false;
         runAnalysis();
         showToast(`已完成分析：${file.name}`);
       } catch (err) {
-        showError(`讀取 Excel 失敗：${err.message}`);
+        showError(`讀取 Backlog Excel 失敗：${err.message}`);
       }
     }
 
-    els.dropzone.addEventListener("click", () => els.fileInput.click());
-    els.fileInput.addEventListener("change", (e) => handleFile(e.target.files[0]));
-    els.dropzone.addEventListener("dragover", (e) => { e.preventDefault(); els.dropzone.classList.add("dragover"); });
-    els.dropzone.addEventListener("dragleave", () => els.dropzone.classList.remove("dragover"));
-    els.dropzone.addEventListener("drop", (e) => {
-      e.preventDefault();
-      els.dropzone.classList.remove("dragover");
-      handleFile(e.dataTransfer.files[0]);
+    async function handleManualLogFile(file) {
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith(".xlsx")) {
+        showError("請上傳 .xlsx 格式的人工 PI 紀錄表檔案。");
+        return;
+      }
+      showError("");
+      currentLogFileName = file.name;
+      try {
+        const buf = await file.arrayBuffer();
+        currentLogSheets = await parseXlsxAllSheets(buf);
+        const defaultSheet = detectManualLogSheet(currentLogSheets);
+        els.logSheetSelect.innerHTML = currentLogSheets
+          .map((s) => `<option value="${escapeHtml(s.sheetName)}" ${s.sheetName === defaultSheet ? "selected" : ""}>${escapeHtml(s.sheetName)}（${s.rows.length} 列）</option>`)
+          .join("");
+        populateLogColumnSelects(defaultSheet);
+        els.logDropzone.classList.add("loaded");
+        els.logZoneTitle.textContent = `2. 已載入人工 PI 紀錄表：${file.name}`;
+        els.logMappingBar.classList.add("show");
+        if (currentParsed) runAnalysis();
+        showToast(`已載入人工 PI 紀錄表：${file.name}（工作表：${defaultSheet}）`);
+      } catch (err) {
+        showError(`讀取人工 PI 紀錄表失敗：${err.message}`);
+      }
+    }
+
+    function wireDropzone(zone, input, handler) {
+      zone.addEventListener("click", () => input.click());
+      input.addEventListener("change", (e) => handler(e.target.files[0]));
+      zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("dragover"); });
+      zone.addEventListener("dragleave", () => zone.classList.remove("dragover"));
+      zone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        zone.classList.remove("dragover");
+        handler(e.dataTransfer.files[0]);
+      });
+    }
+
+    wireDropzone(els.dropzone, els.fileInput, handleBacklogFile);
+    wireDropzone(els.logDropzone, els.logFileInput, handleManualLogFile);
+
+    els.logSheetSelect.addEventListener("change", () => {
+      populateLogColumnSelects(els.logSheetSelect.value);
+      if (currentParsed) runAnalysis();
+    });
+    els.logOrderColSelect.addEventListener("change", () => { if (currentParsed) runAnalysis(); });
+    els.logItemColSelect.addEventListener("change", () => { if (currentParsed) runAnalysis(); });
+    els.clearLogBtn.addEventListener("click", () => {
+      currentLogSheets = null;
+      currentLogFileName = "";
+      els.logFileInput.value = "";
+      els.logDropzone.classList.remove("loaded");
+      els.logZoneTitle.textContent = "2. 點擊選擇或拖曳人工 PI 紀錄表（選填，如 SharePoint 同步 Backup .xlsx）";
+      els.logZoneHint.textContent = "自動鎖定含 SO / Item No. 欄位之工作表（例如 Backlog）並核銷已發送項次";
+      els.logMappingBar.classList.remove("show");
+      if (currentParsed) runAnalysis();
+      showToast("已清除人工 PI 紀錄表");
     });
 
     els.recalcBtn.addEventListener("click", runAnalysis);
@@ -1609,7 +1917,7 @@
       });
     });
 
-    els.copyUnissuedBtn.addEventListener("click", async () => {
+    els.copyCanSendBtn.addEventListener("click", async () => {
       if (!currentAnalysis) return;
       const text = currentAnalysis.canSendOrders.map((o) => o.orderId).join("\n");
       if (!text) {

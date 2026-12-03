@@ -66,13 +66,49 @@ ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）"
 # PI 放行狀態常數
 RELEASE_CAN_SEND = "可發PI"
 RELEASE_BLOCKED = "不可發PI"
-RELEASE_ALREADY_SENT = "已發PI（無須再發）"
+RELEASE_ALREADY_SENT = "已發Auto PI（無須再發）"
+RELEASE_MANUAL_SENT = "已發人工PI（無須再發）"
+
+# 人工 PI 紀錄表常見欄位候選（不分大小寫）
+MANUAL_ORDER_COL_CANDIDATES = [
+    "sales doc.",
+    "sales doc",
+    "sales order",
+    "sales order no.",
+    "sales order no",
+    "so",
+    "so no.",
+    "so no",
+    "order no.",
+    "order no",
+    "訂單編號",
+    "訂單號",
+]
+MANUAL_ITEM_COL_CANDIDATES = [
+    "item",
+    "line item",
+    "item no.",
+    "item no",
+    "line",
+    "line no.",
+    "line no",
+    "項次",
+]
+MANUAL_SENT_DATE_COL_CANDIDATES = [
+    "發送日期",
+    "sent date",
+    "send date",
+    "pi sent date",
+    "pi date",
+    "日期",
+]
 
 # 樣式配色定義
 FILL_HEADER = PatternFill("solid", fgColor="1F4E78")
 FILL_SUBHEADER = PatternFill("solid", fgColor="D9E1F2")
 FILL_UNISSUED = PatternFill("solid", fgColor="FCE4D6")
 FILL_ISSUED = PatternFill("solid", fgColor="E2EFDA")
+FILL_MANUAL_SENT = PatternFill("solid", fgColor="D9EAD3")
 FILL_CAN_SEND = PatternFill("solid", fgColor="DDEBF7")
 FILL_WARN = PatternFill("solid", fgColor="FFF2CC")
 FILL_EXTEND = PatternFill("solid", fgColor="EAD1DC")
@@ -118,6 +154,162 @@ def _normalize_id(series: pd.Series) -> pd.Series:
     """清理訂單編號或項次字串，移除前後空白並將空白字串轉為缺失值。"""
     cleaned = series.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
     return cleaned.replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "<NA>": pd.NA})
+
+
+def _normalize_item_key(value: Any) -> str:
+    """將 Line item 編號正規化供雙表比對（移除前後空白、尾端 .0 與純數字前導零）。"""
+    if not _is_non_empty(value):
+        return ""
+    s = str(value).strip().removesuffix(".0")
+    if s.isdigit():
+        return str(int(s))
+    return s
+
+
+def _auto_detect_column(columns: list[str], candidates: list[str]) -> str | None:
+    """依候選清單（不分大小寫）自動尋找對應欄位名稱。"""
+    lower_map = {str(c).strip().lower(): str(c).strip() for c in columns}
+    for cand in candidates:
+        if cand in lower_map:
+            return lower_map[cand]
+    return None
+
+
+def inspect_excel_sheets(excel_source: Path | BinaryIO) -> dict[str, list[str]]:
+    """讀取 Excel 所有工作表名稱與各表表頭欄位清單（供下拉選單使用）。"""
+    if hasattr(excel_source, "seek"):
+        excel_source.seek(0)
+    wb = openpyxl.load_workbook(excel_source, read_only=True, data_only=True)
+    result: dict[str, list[str]] = {}
+    try:
+        for name in wb.sheetnames:
+            ws = wb[name]
+            headers: list[str] = []
+            for row in ws.iter_rows(min_row=1, max_row=1, values_only=True):
+                headers = [str(v).strip() for v in row if _is_non_empty(v)]
+            result[name] = headers
+    finally:
+        wb.close()
+        if hasattr(excel_source, "seek"):
+            excel_source.seek(0)
+    return result
+
+
+def _detect_manual_log_sheet(log_source: Path | BinaryIO, sheet_name: str | None) -> str:
+    """自動尋找包含訂單編號欄位的人工 PI 紀錄表工作表（例如 人工PI紀錄表.xlsx 的 Backlog 表）。"""
+    sheets_map = inspect_excel_sheets(log_source)
+    if sheet_name:
+        if sheet_name not in sheets_map:
+            raise ValueError(f"人工 PI 紀錄表找不到指定工作表：{sheet_name}（可用：{list(sheets_map.keys())}）")
+        return sheet_name
+    # 優先選擇同時包含訂單號候選與項次候選的工作表
+    for name, cols in sheets_map.items():
+        if _auto_detect_column(cols, MANUAL_ORDER_COL_CANDIDATES) and _auto_detect_column(cols, MANUAL_ITEM_COL_CANDIDATES):
+            return name
+    # 次選包含訂單號候選的工作表
+    for name, cols in sheets_map.items():
+        if _auto_detect_column(cols, MANUAL_ORDER_COL_CANDIDATES):
+            return name
+    return _detect_data_sheet(log_source, None)
+
+
+def load_manual_pi_log(
+    log_source: Path | BinaryIO,
+    sheet_name: str | None = None,
+    order_col: str | None = None,
+    item_col: str | None = None,
+    source_name: str | None = None,
+) -> dict[str, Any]:
+    """讀取 SharePoint／OneDrive 維護的人工 PI 已發送紀錄表。
+
+    支援：
+    - 自動掃描所有工作表，鎖定含訂單號／項次欄位的工作表（如 人工PI紀錄表.xlsx 的 Backlog 表）。
+    - 精準比對模式（指定 item_col）：紀錄表若填了 Item，加入 `(order_id, item_key)` 映射；
+      若同列僅填訂單號而 Item 空白，視為整張訂單已發送（加入 whole_orders 映射）。
+    - 整張訂單比對模式（item_col == "__WHOLE_ORDER__" 或找不到項次欄）：以訂單號整單核銷。
+    """
+    target_sheet = _detect_manual_log_sheet(log_source, sheet_name)
+    if hasattr(log_source, "seek"):
+        log_source.seek(0)
+    log_df = pd.read_excel(log_source, sheet_name=target_sheet, dtype="string")
+    log_df.columns = [str(c).strip() for c in log_df.columns]
+    cols = list(log_df.columns)
+
+    resolved_order_col = (
+        order_col
+        if (order_col and order_col in cols)
+        else _auto_detect_column(cols, MANUAL_ORDER_COL_CANDIDATES)
+    )
+    if not resolved_order_col:
+        raise ValueError(
+            f"人工 PI 紀錄表工作表「{target_sheet}」找不到訂單編號欄位（預期如 SO / Sales Doc. / 訂單編號）。現有欄位：{cols}"
+        )
+
+    if item_col == "__WHOLE_ORDER__":
+        resolved_item_col = None
+    elif item_col and item_col in cols:
+        resolved_item_col = item_col
+    elif item_col is None:
+        resolved_item_col = _auto_detect_column(cols, MANUAL_ITEM_COL_CANDIDATES)
+    else:
+        resolved_item_col = None
+
+    sent_date_col = _auto_detect_column(cols, MANUAL_SENT_DATE_COL_CANDIDATES)
+
+    order_series = _normalize_id(log_df[resolved_order_col])
+    item_series = (
+        _normalize_id(log_df[resolved_item_col])
+        if resolved_item_col
+        else pd.Series([pd.NA] * len(log_df))
+    )
+    date_series = (
+        pd.to_datetime(log_df[sent_date_col], errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+        if sent_date_col
+        else pd.Series([""] * len(log_df))
+    )
+
+    pair_dates: dict[tuple[str, str], str] = {}
+    whole_order_dates: dict[str, str] = {}
+    valid_entries = 0
+
+    for oid, item_val, sent_dt in zip(order_series, item_series, date_series):
+        if pd.isna(oid):
+            continue
+        oid_str = str(oid).strip()
+        if not oid_str:
+            continue
+        valid_entries += 1
+        dt_str = str(sent_dt or "").strip()
+        if resolved_item_col and not pd.isna(item_val):
+            item_key = _normalize_item_key(item_val)
+            if item_key:
+                key = (oid_str, item_key)
+                if key not in pair_dates or dt_str > pair_dates[key]:
+                    pair_dates[key] = dt_str
+            else:
+                if oid_str not in whole_order_dates or dt_str > whole_order_dates[oid_str]:
+                    whole_order_dates[oid_str] = dt_str
+        else:
+            if oid_str not in whole_order_dates or dt_str > whole_order_dates[oid_str]:
+                whole_order_dates[oid_str] = dt_str
+
+    resolved_name = (
+        source_name
+        if source_name
+        else (log_source.name if isinstance(log_source, Path) else "manual_pi_log.xlsx")
+    )
+    return {
+        "file_name": resolved_name,
+        "sheet_name": target_sheet,
+        "order_col": resolved_order_col,
+        "item_col": resolved_item_col,
+        "sent_date_col": sent_date_col,
+        "valid_entries": valid_entries,
+        "pair_set": set(pair_dates.keys()),
+        "pair_dates": pair_dates,
+        "whole_orders": set(whole_order_dates.keys()),
+        "whole_order_dates": whole_order_dates,
+    }
 
 
 def _join_unique_str(series: pd.Series) -> str:
@@ -246,8 +438,30 @@ def analyze_backlog(
     cutoff_ship_date: str = DEFAULT_CUTOFF_SHIP_DATE,
     quote_safe_date: str = DEFAULT_QUOTE_SAFE_DATE,
     source_name: str | None = None,
+    manual_log_source: Path | BinaryIO | None = None,
+    manual_log_sheet: str | None = None,
+    manual_order_col: str | None = None,
+    manual_item_col: str | None = None,
+    manual_log_name: str | None = None,
 ) -> dict[str, Any]:
-    """讀取 Backlog Excel 並同時計算人工 PI 狀態與 2027 調價／報價效期判斷。"""
+    """讀取 Backlog Excel（並可選配比對人工 PI 已發送紀錄表）計算放行與 2027 調價狀態。"""
+    manual_log = (
+        load_manual_pi_log(
+            log_source=manual_log_source,
+            sheet_name=manual_log_sheet,
+            order_col=manual_order_col,
+            item_col=manual_item_col,
+            source_name=manual_log_name,
+        )
+        if manual_log_source is not None
+        else None
+    )
+    has_manual_log = manual_log is not None
+    manual_pairs: set[tuple[str, str]] = manual_log["pair_set"] if manual_log else set()
+    manual_pair_dates: dict[tuple[str, str], str] = manual_log["pair_dates"] if manual_log else {}
+    manual_whole_orders: set[str] = manual_log["whole_orders"] if manual_log else set()
+    manual_whole_dates: dict[str, str] = manual_log["whole_order_dates"] if manual_log else {}
+
     stop_ts = _parse_optional_date(auto_pi_stop_date)
     stop_date_label = stop_ts.strftime("%Y-%m-%d") if stop_ts is not None else None
     eff_ts = _parse_optional_date(effective_date) or pd.Timestamp(DEFAULT_EFFECTIVE_DATE)
@@ -369,6 +583,29 @@ def analyze_backlog(
     df["是否專案報價"] = df["_has_quote"].map({True: "有報價單", False: "無報價單"})
     df["區域(RBU)"] = df["_rbu"]
 
+    # --- 2b. 人工 PI 已發送紀錄表比對（Line item 層級）---
+    if has_manual_log:
+        manual_flags: list[bool] = []
+        manual_dates: list[str] = []
+        item_series_raw = df[item_col] if item_col in df.columns else pd.Series([""] * len(df))
+        for oid, it_val in zip(df[order_col], item_series_raw):
+            oid_str = str(oid).strip()
+            it_key = _normalize_item_key(it_val)
+            if (oid_str, it_key) in manual_pairs:
+                manual_flags.append(True)
+                manual_dates.append(manual_pair_dates.get((oid_str, it_key), ""))
+            elif oid_str in manual_whole_orders:
+                manual_flags.append(True)
+                manual_dates.append(manual_whole_dates.get(oid_str, ""))
+            else:
+                manual_flags.append(False)
+                manual_dates.append("")
+        df["_manual_logged"] = manual_flags
+        df["_manual_sent_date"] = manual_dates
+    else:
+        df["_manual_logged"] = False
+        df["_manual_sent_date"] = ""
+
     # --- 3. 逐訂單彙總 ---
     order_records: list[dict[str, Any]] = []
     for order_id, grp in df.groupby(order_col, sort=False):
@@ -380,18 +617,15 @@ def analyze_backlog(
         max_resp_dt = grp["_resp_dt"].max()
         min_resp_dt = grp["_resp_dt"].min()
 
-        # 訂單 PI 狀態
-        if without_deliv > 0:
-            pi_status = "未發PI"
-            detail_status = "全部無交期" if with_deliv == 0 else "部分有交期"
-        elif after_stop_cnt > 0:
-            pi_status = "未發PI"
-            detail_status = "停發日起回覆(全有交期)"
-        else:
-            pi_status = "已發PI"
-            detail_status = "全部有交期"
+        manual_logged_cnt = int(grp["_manual_logged"].sum()) if has_manual_log else 0
+        manual_unlogged_cnt = total_items - manual_logged_cnt if has_manual_log else total_items
+        sent_dates_list = [d for d in grp["_manual_sent_date"].tolist() if d]
+        latest_manual_sent_date = max(sent_dates_list) if sent_dates_list else ""
 
-        # 訂單 2027 調價處置彙總
+        # 原始系統 Auto PI 狀態（11/30 前全有交期一律視為系統 Auto PI）
+        is_auto_pi = (without_deliv == 0) and (after_stop_cnt == 0)
+
+        # 訂單 2027 調價處置彙總（全單）
         reprice_cnt = int((grp["本項調價處置"] == ACTION_REPRICE).sum())
         extend_cnt = int((grp["本項調價處置"] == ACTION_EXTEND_OR_REPRICE).sum())
         pending_price_cnt = int((grp["本項調價處置"] == ACTION_PENDING).sum())
@@ -410,20 +644,49 @@ def analyze_backlog(
         else:
             order_price_action = ACTION_KEEP_OLD
 
-        # 是否可發PI 放行判斷（明確區分：可發PI / 不可發PI / 已發PI（無須再發））
+        # 整合人工 PI 紀錄表之訂單 PI 狀態與放行判斷
         block_reasons: list[str] = []
-        if pi_status == "已發PI":
+        if is_auto_pi:
+            pi_status = "已發Auto PI"
+            detail_status = "全部有交期(Auto PI)"
+            manual_match_status = "Auto PI（無須比對）" if has_manual_log else "未比對"
             can_send_pi = RELEASE_ALREADY_SENT
             block_reason_str = ""
+        elif has_manual_log and manual_unlogged_cnt == 0:
+            pi_status = "已發人工PI"
+            detail_status = "已發人工PI（紀錄表全項核銷）"
+            manual_match_status = f"全項已發（{manual_logged_cnt}/{total_items}）"
+            can_send_pi = RELEASE_MANUAL_SENT
+            block_reason_str = ""
         else:
+            # 尚未發送完畢：針對「未登錄於紀錄表的剩餘項次」判定交期與調價是否阻擋
+            target_grp = grp.loc[~grp["_manual_logged"]] if has_manual_log else grp
+            t_without_deliv = int((~target_grp["_has_deliv"]).sum())
+            t_reprice = int((target_grp["本項調價處置"] == ACTION_REPRICE).sum())
+            t_extend = int((target_grp["本項調價處置"] == ACTION_EXTEND_OR_REPRICE).sum())
+            t_pending = int((target_grp["本項調價處置"] == ACTION_PENDING).sum())
+
+            if has_manual_log and manual_logged_cnt > 0:
+                pi_status = "未發PI（部分已發人工PI）"
+                manual_match_status = f"部分已發（已發 {manual_logged_cnt} / 未發 {manual_unlogged_cnt}）"
+            else:
+                pi_status = "未發PI"
+                manual_match_status = "未登錄" if has_manual_log else "未比對"
+
             if without_deliv > 0:
-                block_reasons.append(f"缺交期 {without_deliv} 項")
-            if reprice_cnt > 0:
-                block_reasons.append(f"需改新價 {reprice_cnt} 項")
-            if extend_cnt > 0:
-                block_reasons.append(f"需延長報價效期 {extend_cnt} 項")
-            if pending_price_cnt > 0 and without_deliv == 0:
-                block_reasons.append(f"待查報價效期 {pending_price_cnt} 項")
+                detail_status = "全部無交期" if with_deliv == 0 else "部分有交期"
+            else:
+                detail_status = "停發日起回覆(全有交期)"
+
+            if t_without_deliv > 0:
+                block_reasons.append(f"缺交期 {t_without_deliv} 項")
+            if t_reprice > 0:
+                block_reasons.append(f"需改新價 {t_reprice} 項")
+            if t_extend > 0:
+                block_reasons.append(f"需延長報價效期 {t_extend} 項")
+            if t_pending > 0 and t_without_deliv == 0:
+                block_reasons.append(f"待查報價效期 {t_pending} 項")
+
             if block_reasons:
                 can_send_pi = RELEASE_BLOCKED
                 block_reason_str = "；".join(block_reasons)
@@ -433,6 +696,8 @@ def analyze_backlog(
 
         # 風險備註
         risk_notes: list[str] = []
+        if has_manual_log and not is_auto_pi and manual_logged_cnt > 0 and manual_unlogged_cnt > 0:
+            risk_notes.append(f"紀錄表已發 {manual_logged_cnt} 項，尚餘 {manual_unlogged_cnt} 項未發")
         if detail_status == "部分有交期":
             if "Header create date" in grp.columns and "Item create date" in grp.columns:
                 missing_grp = grp.loc[~grp["_has_deliv"]]
@@ -458,6 +723,11 @@ def analyze_backlog(
         after_stop_items_str = (
             _join_item_ids(grp.loc[grp["_after_stop"], item_col]) if item_col in grp.columns else ""
         )
+        manual_unlogged_items_str = (
+            _join_item_ids(grp.loc[~grp["_manual_logged"], item_col])
+            if (has_manual_log and not is_auto_pi and item_col in grp.columns)
+            else ""
+        )
         price_action_items_str = (
             _join_item_ids(
                 grp.loc[grp["本項調價處置"].isin([ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE]), item_col]
@@ -471,6 +741,8 @@ def analyze_backlog(
             "是否可發PI": can_send_pi,
             "不可發PI原因": block_reason_str,
             "整張訂單PI狀態": pi_status,
+            "人工PI紀錄比對": manual_match_status,
+            "最新人工PI發送日": latest_manual_sent_date,
             "PI判斷分類": detail_status,
             "訂單調價處置": order_price_action,
             "區域(RBU)": grp["_rbu"].iloc[0],
@@ -484,11 +756,14 @@ def analyze_backlog(
             "有交期項數": with_deliv,
             "缺交期項數": without_deliv,
             "停發日起回覆項數": after_stop_cnt,
+            "人工PI已發項數": manual_logged_cnt if (has_manual_log and not is_auto_pi) else 0,
+            "人工PI未發項數": manual_unlogged_cnt if (has_manual_log and not is_auto_pi) else (0 if is_auto_pi else total_items),
             "需改新價項數": reprice_cnt,
             "需延長效期項數": extend_cnt,
             "待回單/查效期項數": pending_price_cnt,
             "已套用新價項數": applied_new_cnt,
             "缺交期Item編號": missing_items_str,
+            "人工PI未發Item": manual_unlogged_items_str,
             "停發日起回覆Item編號": after_stop_items_str,
             "需改價/延長效期Item": price_action_items_str,
             "訂單總金額": float(pd.to_numeric(grp["Net value"], errors="coerce").sum())
@@ -504,17 +779,19 @@ def analyze_backlog(
 
     order_summary = pd.DataFrame(order_records)
 
-    # 排序：可發PI（立即放行）最優先 -> 不可發PI（先交期已齊需改價，再缺交期）-> 已發PI（無須再發）
+    # 排序：可發PI（立即放行）-> 不可發PI -> 已發人工PI（無須再發）-> 已發Auto PI（無須再發）
     release_rank = {
         RELEASE_CAN_SEND: 0,
         RELEASE_BLOCKED: 1,
-        RELEASE_ALREADY_SENT: 2,
+        RELEASE_MANUAL_SENT: 2,
+        RELEASE_ALREADY_SENT: 3,
     }
     detail_rank = {
         "停發日起回覆(全有交期)": 0,
         "部分有交期": 1,
         "全部無交期": 2,
-        "全部有交期": 3,
+        "已發人工PI（紀錄表全項核銷）": 3,
+        "全部有交期(Auto PI)": 4,
     }
     order_summary["_rrank"] = order_summary["是否可發PI"].map(release_rank)
     order_summary["_drank"] = order_summary["PI判斷分類"].map(detail_rank)
@@ -524,7 +801,12 @@ def analyze_backlog(
         .reset_index(drop=True)
     )
 
-    unissued_orders = order_summary.loc[order_summary["整張訂單PI狀態"] == "未發PI"].copy()
+    unissued_orders = order_summary.loc[
+        order_summary["是否可發PI"].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED])
+    ].copy()
+    manual_sent_orders = order_summary.loc[
+        order_summary["是否可發PI"] == RELEASE_MANUAL_SENT
+    ].copy()
     unfixed_orders = order_summary.loc[order_summary["Fix未鎖定項數"] > 0].copy()
 
     # 將訂單層級判斷回填到明細表
@@ -533,6 +815,7 @@ def analyze_backlog(
         "是否可發PI",
         "不可發PI原因",
         "整張訂單PI狀態",
+        "人工PI紀錄比對",
         "PI判斷分類",
         "訂單調價處置",
         "訂單總項數",
@@ -543,6 +826,17 @@ def analyze_backlog(
     detail_df = df.merge(order_summary[merge_cols], on=order_col, how="left")
     detail_df["本項有無交期"] = detail_df["_has_deliv"].map({True: "有交期", False: "無交期"})
     detail_df["本項是否停發日起回覆"] = detail_df["_after_stop"].map({True: "是", False: "否"})
+    if has_manual_log:
+        detail_df["本項人工PI核銷"] = detail_df.apply(
+            lambda r: "Auto PI"
+            if r["是否可發PI"] == RELEASE_ALREADY_SENT
+            else ("已發人工PI" if r["_manual_logged"] else "尚未發送"),
+            axis=1,
+        )
+        detail_df["人工PI發送日期"] = detail_df["_manual_sent_date"]
+    else:
+        detail_df["本項人工PI核銷"] = "未比對"
+        detail_df["人工PI發送日期"] = ""
     detail_df["Fix鎖定狀態"] = detail_df.apply(
         lambda r: "已鎖定(X)"
         if r["_has_fix"]
@@ -552,7 +846,7 @@ def analyze_backlog(
     helper_cols = [
         "_has_deliv", "_confirm_dt", "_resp_dt", "_after_stop", "_has_fix",
         "_unfixed_with_deliv", "_rbu", "_order_dt", "_pricing_dt", "_need_dt",
-        "_has_quote", "_quote_valid_dt",
+        "_has_quote", "_quote_valid_dt", "_manual_logged", "_manual_sent_date",
     ]
     detail_df = detail_df.drop(columns=helper_cols)
 
@@ -569,6 +863,8 @@ def analyze_backlog(
         for c in [
             "是否可發PI",
             "不可發PI原因",
+            "本項人工PI核銷",
+            "人工PI發送日期",
             "本項調價處置",
             "調價規則明細",
             "整張訂單PI狀態",
@@ -605,6 +901,11 @@ def analyze_backlog(
     stats = {
         "source_file": resolved_name,
         "sheet_name": target_sheet,
+        "manual_log_file": manual_log["file_name"] if manual_log else None,
+        "manual_log_sheet": manual_log["sheet_name"] if manual_log else None,
+        "manual_log_order_col": manual_log["order_col"] if manual_log else None,
+        "manual_log_item_col": manual_log["item_col"] if manual_log else None,
+        "manual_log_entries": manual_log["valid_entries"] if manual_log else 0,
         "auto_pi_stop_date": stop_date_label,
         "effective_date": eff_ts.strftime("%Y-%m-%d"),
         "new_price_date": new_price_ts.strftime("%Y-%m-%d"),
@@ -615,18 +916,20 @@ def analyze_backlog(
         "total_orders": int(len(order_summary)),
         "can_send_pi_orders": int((order_summary["是否可發PI"] == RELEASE_CAN_SEND).sum()),
         "blocked_pi_orders": int((order_summary["是否可發PI"] == RELEASE_BLOCKED).sum()),
-        "issued_orders": int((order_summary["整張訂單PI狀態"] == "已發PI").sum()),
-        "unissued_orders": int((order_summary["整張訂單PI狀態"] == "未發PI").sum()),
-        "all_missing_orders": int((order_summary["PI判斷分類"] == "全部無交期").sum()),
-        "partial_missing_orders": int((order_summary["PI判斷分類"] == "部分有交期").sum()),
-        "after_stop_date_orders": int((order_summary["PI判斷分類"] == "停發日起回覆(全有交期)").sum()),
-        "issued_line_items": int((detail_df["整張訂單PI狀態"] == "已發PI").sum()),
-        "unissued_line_items": int((detail_df["整張訂單PI狀態"] == "未發PI").sum()),
+        "manual_sent_orders": int((order_summary["是否可發PI"] == RELEASE_MANUAL_SENT).sum()),
+        "partial_manual_sent_orders": int((order_summary["整張訂單PI狀態"] == "未發PI（部分已發人工PI）").sum()),
+        "issued_orders": int((order_summary["是否可發PI"] == RELEASE_ALREADY_SENT).sum()),
+        "unissued_orders": int(len(unissued_orders)),
+        "all_missing_orders": int((unissued_orders["PI判斷分類"] == "全部無交期").sum()),
+        "partial_missing_orders": int((unissued_orders["PI判斷分類"] == "部分有交期").sum()),
+        "after_stop_date_orders": int((unissued_orders["PI判斷分類"] == "停發日起回覆(全有交期)").sum()),
+        "issued_line_items": int((detail_df["是否可發PI"] == RELEASE_ALREADY_SENT).sum()),
+        "manual_sent_line_items": int((detail_df["本項人工PI核銷"] == "已發人工PI").sum()),
+        "unissued_line_items": int(detail_df["是否可發PI"].isin([RELEASE_CAN_SEND, RELEASE_BLOCKED]).sum()),
         "missing_deliv_line_items": int((detail_df["本項有無交期"] == "無交期").sum()),
         "after_stop_line_items": int((detail_df["本項是否停發日起回覆"] == "是").sum()),
         "unfixed_orders": int(len(unfixed_orders)),
         "unfixed_line_items": int((detail_df["Fix鎖定狀態"] == "有交期但未鎖定").sum()),
-        # 2027 調價與效期統計（Line item & 訂單層級）
         "reprice_items": int((detail_df["本項調價處置"] == ACTION_REPRICE).sum()),
         "extend_quote_items": int((detail_df["本項調價處置"] == ACTION_EXTEND_OR_REPRICE).sum()),
         "pending_price_items": int((detail_df["本項調價處置"] == ACTION_PENDING).sum()),
@@ -644,6 +947,7 @@ def analyze_backlog(
         "stats": stats,
         "order_summary": order_summary,
         "unissued_orders": unissued_orders,
+        "manual_sent_orders": manual_sent_orders,
         "unfixed_orders": unfixed_orders,
         "price_action_df": price_action_df,
         "detail_df": detail_df,
@@ -701,7 +1005,7 @@ def _write_df_to_sheet(
                     cell.fill = FILL_CAN_SEND
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="1F4E78")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif cell_val in ("未發PI", RELEASE_BLOCKED, ACTION_REPRICE, "需改新價 + 需延長效期"):
+                elif cell_val in ("未發PI", "未發PI（部分已發人工PI）", RELEASE_BLOCKED, ACTION_REPRICE, "需改新價 + 需延長效期"):
                     cell.fill = FILL_UNISSUED
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="9C0006")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -713,7 +1017,7 @@ def _write_df_to_sheet(
                     cell.fill = FILL_WARN
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="7F6000")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif cell_val in ("已發PI", RELEASE_ALREADY_SENT, ACTION_APPLIED_NEW, ACTION_KEEP_OLD):
+                elif cell_val in ("已發Auto PI", "已發人工PI", RELEASE_ALREADY_SENT, RELEASE_MANUAL_SENT, ACTION_APPLIED_NEW, ACTION_KEEP_OLD):
                     cell.fill = FILL_ISSUED
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="274E13")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -744,25 +1048,25 @@ def _build_summary_sheet(
     ws["A1"].font = FONT_TITLE
     ws.merge_cells("A1:D1")
 
+    manual_log_desc = (
+        f"{stats['manual_log_file']}（工作表：{stats['manual_log_sheet']}，{stats['manual_log_entries']} 筆）"
+        if stats["manual_log_file"]
+        else "未提供（僅依停發日規則判斷）"
+    )
     meta_rows = [
-        ("來源檔案", stats["source_file"], "讀取工作表", stats["sheet_name"]),
+        ("來源 Backlog 檔", stats["source_file"], "讀取工作表", stats["sheet_name"]),
+        ("人工PI 紀錄表", manual_log_desc, "排除非訂單列數", stats["excluded_rows"]),
         (
             "停止自動發PI起日",
             stats["auto_pi_stop_date"] or "未啟用",
-            "排除非訂單列數",
-            stats["excluded_rows"],
+            "價格公告日（全區統一）",
+            stats["effective_date"],
         ),
         (
             "2027 新價生效日",
             stats["new_price_date"],
-            "舊價交期截止日",
-            stats["cutoff_ship_date"],
-        ),
-        (
-            "報價安全效期日",
-            f">= {stats['quote_safe_date']}",
-            "價格公告日（全區統一）",
-            stats["effective_date"],
+            "舊價交期 / 報價安全效期",
+            f"<= {stats['cutoff_ship_date']} / >= {stats['quote_safe_date']}",
         ),
     ]
     for idx, row in enumerate(meta_rows, start=3):
@@ -780,49 +1084,17 @@ def _build_summary_sheet(
         cell.border = BORDER_CELL
 
     kpi_data = [
-        ("PI放行結論", "可發PI（立即放行）", stats["can_send_pi_orders"], "未發PI、全部有交期且整張單皆免改價"),
-        ("PI放行結論", "不可發PI（攔截待處理）", stats["blocked_pi_orders"], "尚有缺交期，或含需改新價／延長報價效期項次"),
-        ("PI放行結論", "已發PI（無須再發）", stats["issued_orders"], "全有交期且回覆日早於停發日"),
+        ("PI放行結論", "可發PI（立即放行）", stats["can_send_pi_orders"], "尚有未發項次、未發項交期已齊且全免改價"),
+        ("PI放行結論", "不可發PI（攔截待處理）", stats["blocked_pi_orders"], "未發項尚缺交期，或含需改新價／延長報價效期"),
+        ("PI放行結論", "已發人工PI（無須再發）", stats["manual_sent_orders"], f"紀錄表全項核銷（共 {stats['manual_sent_line_items']} 筆明細已登記；另 {stats['partial_manual_sent_orders']} 張部分已發）"),
+        ("PI放行結論", "已發Auto PI（無須再發）", stats["issued_orders"], "停發日前全部有交期（系統自動發送）"),
         ("人工PI｜訂單", "有效訂單總數", stats["total_orders"], f"共 {stats['valid_line_items']} 筆 Line item"),
-        ("人工PI｜訂單", "未發PI 訂單數（合計）", stats["unissued_orders"], "可發PI + 不可發PI，詳見「未發PI清單」"),
-        ("未發PI細分", "  └ 全部無交期", stats["all_missing_orders"], "整張訂單皆尚未回覆交期"),
-        ("未發PI細分", "  └ 部分有交期", stats["partial_missing_orders"], "部分 Line item 已押交期、部分缺交期"),
-        (
-            "未發PI細分",
-            "  └ 停發日起回覆(全有交期)",
-            stats["after_stop_date_orders"],
-            f"全部有交期但含 Response Date >= {stats['auto_pi_stop_date']}" if stats["auto_pi_stop_date"] else "未啟用",
-        ),
-        (
-            "2027調價｜明細",
-            "需改新價（無報價單）",
-            stats["reprice_items"],
-            f"涉及 {stats['reprice_orders']} 張訂單｜不符合舊價規則且 Pricing Date < {stats['new_price_date']}",
-        ),
-        (
-            "2027調價｜明細",
-            "需延長報價效期 / 改新價（有報價單）",
-            stats["extend_quote_items"],
-            f"涉及 {stats['extend_quote_orders']} 張訂單｜效期 < {stats['quote_safe_date']} 且交期 > {stats['cutoff_ship_date']}",
-        ),
-        (
-            "2027調價｜明細",
-            "待回單 / 待查效期",
-            stats["pending_price_items"],
-            f"涉及 {stats['pending_price_orders']} 張訂單｜過渡期尚未回單或查無報價效期",
-        ),
-        (
-            "2027調價｜明細",
-            "免改價（已套用 2027 新價）",
-            stats["applied_new_price_items"],
-            f"Pricing Date >= {stats['new_price_date']}（已改新價免重改）",
-        ),
-        (
-            "2027調價｜明細",
-            "免改價（維持舊價 / 報價價）",
-            stats["keep_old_price_items"],
-            "符合舊價規則或報價單效期 >= 安全效期日",
-        ),
+        ("人工PI｜訂單", "仍待處理訂單數（可發+不可發）", stats["unissued_orders"], "詳見「未發PI清單」"),
+        ("2027調價｜明細", "需改新價（無報價單）", stats["reprice_items"], f"涉及 {stats['reprice_orders']} 張訂單｜不符合舊價規則且 Pricing Date < {stats['new_price_date']}"),
+        ("2027調價｜明細", "需延長報價效期 / 改新價（有報價單）", stats["extend_quote_items"], f"涉及 {stats['extend_quote_orders']} 張訂單｜效期 < {stats['quote_safe_date']} 且交期 > {stats['cutoff_ship_date']}"),
+        ("2027調價｜明細", "待回單 / 待查效期", stats["pending_price_items"], f"涉及 {stats['pending_price_orders']} 張訂單｜過渡期尚未回單或查無報價效期"),
+        ("2027調價｜明細", "免改價（已套用 2027 新價）", stats["applied_new_price_items"], f"Pricing Date >= {stats['new_price_date']}（已改新價免重改）"),
+        ("2027調價｜明細", "免改價（維持舊價 / 報價價）", stats["keep_old_price_items"], "符合舊價規則或報價單效期 >= 安全效期日"),
         ("風險複核", "Fix 未鎖定訂單數", stats["unfixed_orders"], f"共 {stats['unfixed_line_items']} 筆有交期但 Fix 空白"),
     ]
     for offset, row_data in enumerate(kpi_data, start=1):
@@ -835,8 +1107,8 @@ def _build_summary_sheet(
                 in (
                     "可發PI（立即放行）",
                     "不可發PI（攔截待處理）",
-                    "已發PI（無須再發）",
-                    "未發PI 訂單數（合計）",
+                    "已發人工PI（無須再發）",
+                    "已發Auto PI（無須再發）",
                     "需改新價（無報價單）",
                     "需延長報價效期 / 改新價（有報價單）",
                 )
@@ -848,11 +1120,11 @@ def _build_summary_sheet(
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             if row_data[1] == "可發PI（立即放行）":
                 cell.fill = FILL_CAN_SEND
-            elif row_data[1] in ("不可發PI（攔截待處理）", "未發PI 訂單數（合計）", "需改新價（無報價單）"):
+            elif row_data[1] in ("不可發PI（攔截待處理）", "需改新價（無報價單）"):
                 cell.fill = FILL_UNISSUED
             elif row_data[1] == "需延長報價效期 / 改新價（有報價單）":
                 cell.fill = FILL_EXTEND
-            elif row_data[1] == "已發PI（無須再發）":
+            elif row_data[1] in ("已發人工PI（無須再發）", "已發Auto PI（無須再發）"):
                 cell.fill = FILL_ISSUED
             elif row_data[1] in ("待回單 / 待查效期", "Fix 未鎖定訂單數") and row_data[2] > 0:
                 cell.fill = FILL_WARN
@@ -915,12 +1187,20 @@ def export_report_bytes(result: dict[str, Any]) -> bytes:
 
 
 def find_default_input(base_dir: Path) -> Path:
-    """在指定資料夾中自動尋找 Backlog Excel 檔案（排除已產出的結果檔）。"""
+    """在指定資料夾中自動尋找 Backlog Excel 檔案（排除已產出的結果檔與紀錄表）。"""
     candidates = [
         p
         for p in sorted(base_dir.glob("*.xlsx"), key=lambda x: x.stat().st_mtime, reverse=True)
-        if not p.name.startswith("~$") and "_PI判斷結果" not in p.stem
+        if not p.name.startswith("~$")
+        and "_PI判斷結果" not in p.stem
+        and "backlog" in p.stem.lower()
     ]
+    if not candidates:
+        candidates = [
+            p
+            for p in sorted(base_dir.glob("*.xlsx"), key=lambda x: x.stat().st_mtime, reverse=True)
+            if not p.name.startswith("~$") and "_PI判斷結果" not in p.stem
+        ]
     if not candidates:
         raise FileNotFoundError(f"在 {base_dir} 找不到可處理的 .xlsx 檔案。")
     return candidates[0]
@@ -928,9 +1208,13 @@ def find_default_input(base_dir: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="依據 SAP Backlog 報表判斷人工 PI 狀態與 2027 調價／效期延長需求")
-    parser.add_argument("input_file", nargs="?", help="Backlog Excel 檔案路徑（省略時自動讀取目前資料夾最新檔案）")
+    parser.add_argument("input_file", nargs="?", help="Backlog Excel 檔案路徑（省略時自動讀取目前資料夾最新 Backlog 檔案）")
     parser.add_argument("-o", "--output", help="輸出 Excel 檔案路徑（預設為 <原檔名>_PI判斷結果.xlsx）")
-    parser.add_argument("--sheet", help="指定工作表名稱（預設自動偵測第一個含資料工作表）")
+    parser.add_argument("--sheet", help="指定 Backlog 工作表名稱（預設自動偵測第一個含資料工作表）")
+    parser.add_argument("--manual-log", help="人工 PI 已發送紀錄表 Excel 路徑（例如 SharePoint 同步之 人工PI紀錄表.xlsx）")
+    parser.add_argument("--manual-sheet", help="指定人工 PI 紀錄表工作表名稱（預設自動偵測含 SO / Item 欄位之工作表）")
+    parser.add_argument("--manual-order-col", help="人工 PI 紀錄表之訂單號欄位名稱（省略時自動偵測）")
+    parser.add_argument("--manual-item-col", help="人工 PI 紀錄表之項次欄位名稱（省略時自動偵測；傳入 __WHOLE_ORDER__ 整單比對）")
     parser.add_argument("--order-col", default=DEFAULT_ORDER_COL, help=f"訂單編號欄位名稱（預設：{DEFAULT_ORDER_COL}）")
     parser.add_argument("--deliv-col", default=DEFAULT_DELIV_COL, help=f"交期欄位名稱（預設：{DEFAULT_DELIV_COL}）")
     parser.add_argument("--resp-col", default=DEFAULT_RESP_COL, help=f"回覆日欄位名稱（預設：{DEFAULT_RESP_COL}）")
@@ -949,6 +1233,10 @@ def main() -> None:
     if not input_path.exists():
         raise FileNotFoundError(f"找不到檔案：{input_path}")
 
+    manual_log_path = Path(args.manual_log) if args.manual_log else None
+    if manual_log_path and not manual_log_path.exists():
+        raise FileNotFoundError(f"找不到人工 PI 紀錄表：{manual_log_path}")
+
     output_path = (
         Path(args.output)
         if args.output
@@ -966,15 +1254,27 @@ def main() -> None:
         new_price_date=args.new_price_date,
         cutoff_ship_date=args.cutoff_ship_date,
         quote_safe_date=args.quote_safe_date,
+        manual_log_source=manual_log_path,
+        manual_log_sheet=args.manual_sheet,
+        manual_order_col=args.manual_order_col,
+        manual_item_col=args.manual_item_col,
     )
     export_report(result, output_path)
 
     s = result["stats"]
     print(f"來源檔案：{s['source_file']}（工作表：{s['sheet_name']}）")
+    if s["manual_log_file"]:
+        print(
+            f"人工PI紀錄表：{s['manual_log_file']}（工作表：{s['manual_log_sheet']}，"
+            f"欄位：{s['manual_log_order_col']} + {s['manual_log_item_col'] or '整張訂單'}，共 {s['manual_log_entries']} 筆）"
+        )
     print(f"停止自動發PI起日：{s['auto_pi_stop_date'] or '未啟用'} ｜ 排除非訂單列：{s['excluded_rows']} 筆")
     print(f"有效訂單總數：{s['total_orders']} 張（{s['valid_line_items']} 筆 Line item）")
-    print(f"  [PI放行結論] 可發PI：{s['can_send_pi_orders']} 張 ｜ 不可發PI：{s['blocked_pi_orders']} 張 ｜ 已發PI（無須再發）：{s['issued_orders']} 張")
-    print(f"  [人工PI細分] 未發PI合計：{s['unissued_orders']} 張（全無 {s['all_missing_orders']} / 部分 {s['partial_missing_orders']} / 停發日起 {s['after_stop_date_orders']}）")
+    print(
+        f"  [PI放行結論] 可發PI：{s['can_send_pi_orders']} 張 ｜ 不可發PI：{s['blocked_pi_orders']} 張 ｜ "
+        f"已發人工PI（無須再發）：{s['manual_sent_orders']} 張（另有 {s['partial_manual_sent_orders']} 張部分已發） ｜ "
+        f"已發Auto PI（無須再發）：{s['issued_orders']} 張"
+    )
     print(
         f"  [2027調價] 需改新價：{s['reprice_items']} 筆（{s['reprice_orders']} 張單） ｜ "
         f"需延長效期/改新價：{s['extend_quote_items']} 筆（{s['extend_quote_orders']} 張單） ｜ "
