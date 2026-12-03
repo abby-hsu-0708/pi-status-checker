@@ -13,13 +13,16 @@ import streamlit as st
 import check_pi_status
 
 # 防止 Streamlit Cloud 熱重載時 sys.modules 仍快取舊版 check_pi_status 模組導致 ImportError
-if not hasattr(check_pi_status, "DEFAULT_EFFECTIVE_DATE"):
+if not hasattr(check_pi_status, "RELEASE_CAN_SEND"):
     check_pi_status = importlib.reload(check_pi_status)
 
 ACTION_APPLIED_NEW = check_pi_status.ACTION_APPLIED_NEW
 ACTION_EXTEND_OR_REPRICE = check_pi_status.ACTION_EXTEND_OR_REPRICE
 ACTION_PENDING = check_pi_status.ACTION_PENDING
 ACTION_REPRICE = check_pi_status.ACTION_REPRICE
+RELEASE_CAN_SEND = check_pi_status.RELEASE_CAN_SEND
+RELEASE_BLOCKED = check_pi_status.RELEASE_BLOCKED
+RELEASE_ALREADY_SENT = check_pi_status.RELEASE_ALREADY_SENT
 DEFAULT_AUTO_PI_STOP_DATE = check_pi_status.DEFAULT_AUTO_PI_STOP_DATE
 DEFAULT_CUTOFF_SHIP_DATE = check_pi_status.DEFAULT_CUTOFF_SHIP_DATE
 DEFAULT_DELIV_COL = check_pi_status.DEFAULT_DELIV_COL
@@ -194,21 +197,28 @@ st.caption(
     f"已排除非訂單列（合計列/空白）：{stats['excluded_rows']} 筆"
 )
 
-st.subheader("人工 PI 狀態總覽")
+st.subheader("人工 PI 放行結論總覽")
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("有效訂單總數", f"{stats['total_orders']:,}", f"{stats['valid_line_items']:,} 筆 Line item")
-c2.metric("已發PI 訂單數", f"{stats['issued_orders']:,}", f"{stats['issued_line_items']:,} 筆明細")
-c3.metric(
-    "未發PI 訂單數（待處理）",
-    f"{stats['unissued_orders']:,}",
-    f"全無 {stats['all_missing_orders']} / 部分 {stats['partial_missing_orders']} / 停發日起 {stats['after_stop_date_orders']}",
+c1.metric(
+    "可發PI（立即放行）",
+    f"{stats['can_send_pi_orders']:,} 張",
+    "交期已齊且整張單皆免改價",
+)
+c2.metric(
+    "不可發PI（攔截待處理）",
+    f"{stats['blocked_pi_orders']:,} 張",
+    "缺交期或含改價／延長效期項",
     delta_color="inverse",
 )
+c3.metric(
+    "已發PI（無須再發）",
+    f"{stats['issued_orders']:,} 張",
+    f"共 {stats['issued_line_items']:,} 筆明細",
+)
 c4.metric(
-    "Fix 未鎖定複核",
-    f"{stats['unfixed_orders']:,}",
-    f"{stats['unfixed_line_items']} 筆有交期但 Fix 空白",
-    delta_color="off",
+    "有效訂單總數",
+    f"{stats['total_orders']:,} 張",
+    f"未發合計 {stats['unissued_orders']} 張（{stats['valid_line_items']:,} 筆明細）",
 )
 
 st.subheader("2027 調價與報價效期總覽")
@@ -251,11 +261,16 @@ with action_col1:
     )
 
 with action_col2:
-    with st.expander(f"複製未發PI 訂單號（共 {stats['unissued_orders']} 張）"):
-        if unissued_orders.empty:
-            st.write("目前無未發PI 訂單。")
+    can_send_order_ids = (
+        unissued_orders.loc[unissued_orders["是否可發PI"] == RELEASE_CAN_SEND, order_col]
+        .astype(str)
+        .tolist()
+    )
+    with st.expander(f"複製「可發PI」訂單號（共 {len(can_send_order_ids)} 張，直接貼 SAP）"):
+        if not can_send_order_ids:
+            st.write("目前無可立即放行發送之 PI 訂單。")
         else:
-            st.code("\n".join(unissued_orders[order_col].astype(str).tolist()), language="text")
+            st.code("\n".join(can_send_order_ids), language="text")
 
 with action_col3:
     price_action_order_ids = sorted(
@@ -267,7 +282,7 @@ with action_col3:
         .unique()
         .tolist()
     )
-    with st.expander(f"複製需改價／延長效期訂單號（共 {len(price_action_order_ids)} 張）"):
+    with st.expander(f"複製「需改價／延長效期」訂單號（共 {len(price_action_order_ids)} 張）"):
         if not price_action_order_ids:
             st.write("目前無需改新價或延長效期之訂單。")
         else:
@@ -280,7 +295,7 @@ search_kw = st.text_input(
 
 tab_unissued, tab_price, tab_all, tab_unfixed, tab_trigger = st.tabs(
     [
-        f"未發PI 清單 ({stats['unissued_orders']})",
+        f"未發PI 清單（可發 {stats['can_send_pi_orders']} / 不可發 {stats['blocked_pi_orders']}）",
         f"需改新價 / 延長效期 ({stats['reprice_items'] + stats['extend_quote_items']} 筆待辦 / {stats['pending_price_items']} 筆待確認)",
         f"全部訂單彙總 ({stats['total_orders']})",
         f"Fix 未鎖定複核 ({stats['unfixed_orders']})",
@@ -289,24 +304,24 @@ tab_unissued, tab_price, tab_all, tab_unfixed, tab_trigger = st.tabs(
 )
 
 with tab_unissued:
-    detail_filter = st.radio(
-        "PI 判斷分類篩選",
-        options=["全部", "全部無交期", "部分有交期", "停發日起回覆(全有交期)"],
+    release_filter = st.radio(
+        "放行篩選（是否可發PI）",
+        options=["全部未發PI", RELEASE_CAN_SEND, RELEASE_BLOCKED],
         horizontal=True,
     )
     df_view = unissued_orders.copy()
-    if detail_filter != "全部":
-        df_view = df_view.loc[df_view["PI判斷分類"] == detail_filter]
+    if release_filter != "全部未發PI":
+        df_view = df_view.loc[df_view["是否可發PI"] == release_filter]
     df_view = filter_dataframe(
         df_view,
         search_kw,
-        [order_col, "客戶名稱", "PO No.", "訂單調價處置", "風險備註"],
+        [order_col, "是否可發PI", "不可發PI原因", "客戶名稱", "PO No.", "訂單調價處置", "風險備註"],
     )
     st.dataframe(format_date_columns(df_view), width="stretch", hide_index=True)
 
 with tab_price:
     price_filter = st.radio(
-        "2027 調價處置篩選",
+        "2027 本項調價處置篩選",
         options=[
             "全部需處理與待確認",
             ACTION_REPRICE,
@@ -318,16 +333,16 @@ with tab_price:
     )
     if price_filter == ACTION_APPLIED_NEW:
         applied_cols = [c for c in price_action_df.columns if c in detail_df.columns]
-        df_view = detail_df.loc[detail_df["調價處置"] == ACTION_APPLIED_NEW, applied_cols].copy()
+        df_view = detail_df.loc[detail_df["本項調價處置"] == ACTION_APPLIED_NEW, applied_cols].copy()
     elif price_filter == "全部需處理與待確認":
         df_view = price_action_df.copy()
     else:
-        df_view = price_action_df.loc[price_action_df["調價處置"] == price_filter].copy()
+        df_view = price_action_df.loc[price_action_df["本項調價處置"] == price_filter].copy()
 
     df_view = filter_dataframe(
         df_view,
         search_kw,
-        [order_col, "Sold-to Name(F)", "PO No.", "Model", "CRM Quotation", "調價規則明細"],
+        [order_col, "是否可發PI", "Sold-to Name(F)", "PO No.", "Model", "CRM Quotation", "調價規則明細"],
     )
     if df_view.empty:
         st.info("目前無符合條件之明細。")
@@ -336,17 +351,17 @@ with tab_price:
 
 with tab_all:
     status_filter = st.radio(
-        "PI 狀態篩選",
-        options=["全部", "未發PI", "已發PI"],
+        "是否可發PI 篩選",
+        options=["全部", RELEASE_CAN_SEND, RELEASE_BLOCKED, RELEASE_ALREADY_SENT],
         horizontal=True,
     )
     df_view = order_summary.copy()
     if status_filter != "全部":
-        df_view = df_view.loc[df_view["整張訂單PI狀態"] == status_filter]
+        df_view = df_view.loc[df_view["是否可發PI"] == status_filter]
     df_view = filter_dataframe(
         df_view,
         search_kw,
-        [order_col, "客戶名稱", "PO No.", "訂單調價處置", "風險備註"],
+        [order_col, "是否可發PI", "不可發PI原因", "客戶名稱", "PO No.", "訂單調價處置", "風險備註"],
     )
     st.dataframe(format_date_columns(df_view), width="stretch", hide_index=True)
 
@@ -378,6 +393,8 @@ with tab_trigger:
         for c in [
             order_col,
             item_col,
+            "是否可發PI",
+            "不可發PI原因",
             "Sold-to Name(F)",
             "PO No.",
             "Model",
@@ -387,13 +404,13 @@ with tab_trigger:
             deliv_col,
             resp_col,
             "PI判斷分類",
-            "調價處置",
+            "本項調價處置",
         ]
         if c in trigger_df.columns
     ]
     df_view = filter_dataframe(
         trigger_df[preferred_cols],
         search_kw,
-        [order_col, "Sold-to Name(F)", "PO No.", "Model", "調價處置"],
+        [order_col, "是否可發PI", "Sold-to Name(F)", "PO No.", "Model", "本項調價處置"],
     )
     st.dataframe(format_date_columns(df_view), width="stretch", hide_index=True)

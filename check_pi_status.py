@@ -63,11 +63,17 @@ ACTION_PENDING = "待回單 / 待查效期"
 ACTION_APPLIED_NEW = "免改價（已套用新價）"
 ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）"
 
+# PI 放行狀態常數
+RELEASE_CAN_SEND = "可發PI"
+RELEASE_BLOCKED = "不可發PI"
+RELEASE_ALREADY_SENT = "已發PI（無須再發）"
+
 # 樣式配色定義
 FILL_HEADER = PatternFill("solid", fgColor="1F4E78")
 FILL_SUBHEADER = PatternFill("solid", fgColor="D9E1F2")
 FILL_UNISSUED = PatternFill("solid", fgColor="FCE4D6")
 FILL_ISSUED = PatternFill("solid", fgColor="E2EFDA")
+FILL_CAN_SEND = PatternFill("solid", fgColor="DDEBF7")
 FILL_WARN = PatternFill("solid", fgColor="FFF2CC")
 FILL_EXTEND = PatternFill("solid", fgColor="EAD1DC")
 FONT_HEADER = Font(name="Microsoft JhengHei", size=10, bold=True, color="FFFFFF")
@@ -358,7 +364,7 @@ def analyze_backlog(
             ["_order_dt", "_pricing_dt", "_need_dt", "_confirm_dt", "_has_quote", "_quote_valid_dt"]
         ].itertuples(index=False, name=None)
     ]
-    df["調價處置"] = [r[0] for r in price_results]
+    df["本項調價處置"] = [r[0] for r in price_results]
     df["調價規則明細"] = [r[1] for r in price_results]
     df["是否專案報價"] = df["_has_quote"].map({True: "有報價單", False: "無報價單"})
     df["區域(RBU)"] = df["_rbu"]
@@ -386,10 +392,10 @@ def analyze_backlog(
             detail_status = "全部有交期"
 
         # 訂單 2027 調價處置彙總
-        reprice_cnt = int((grp["調價處置"] == ACTION_REPRICE).sum())
-        extend_cnt = int((grp["調價處置"] == ACTION_EXTEND_OR_REPRICE).sum())
-        pending_price_cnt = int((grp["調價處置"] == ACTION_PENDING).sum())
-        applied_new_cnt = int((grp["調價處置"] == ACTION_APPLIED_NEW).sum())
+        reprice_cnt = int((grp["本項調價處置"] == ACTION_REPRICE).sum())
+        extend_cnt = int((grp["本項調價處置"] == ACTION_EXTEND_OR_REPRICE).sum())
+        pending_price_cnt = int((grp["本項調價處置"] == ACTION_PENDING).sum())
+        applied_new_cnt = int((grp["本項調價處置"] == ACTION_APPLIED_NEW).sum())
 
         if reprice_cnt > 0 and extend_cnt > 0:
             order_price_action = "需改新價 + 需延長效期"
@@ -403,6 +409,27 @@ def analyze_backlog(
             order_price_action = ACTION_APPLIED_NEW
         else:
             order_price_action = ACTION_KEEP_OLD
+
+        # 是否可發PI 放行判斷（明確區分：可發PI / 不可發PI / 已發PI（無須再發））
+        block_reasons: list[str] = []
+        if pi_status == "已發PI":
+            can_send_pi = RELEASE_ALREADY_SENT
+            block_reason_str = ""
+        else:
+            if without_deliv > 0:
+                block_reasons.append(f"缺交期 {without_deliv} 項")
+            if reprice_cnt > 0:
+                block_reasons.append(f"需改新價 {reprice_cnt} 項")
+            if extend_cnt > 0:
+                block_reasons.append(f"需延長報價效期 {extend_cnt} 項")
+            if pending_price_cnt > 0 and without_deliv == 0:
+                block_reasons.append(f"待查報價效期 {pending_price_cnt} 項")
+            if block_reasons:
+                can_send_pi = RELEASE_BLOCKED
+                block_reason_str = "；".join(block_reasons)
+            else:
+                can_send_pi = RELEASE_CAN_SEND
+                block_reason_str = ""
 
         # 風險備註
         risk_notes: list[str] = []
@@ -433,7 +460,7 @@ def analyze_backlog(
         )
         price_action_items_str = (
             _join_item_ids(
-                grp.loc[grp["調價處置"].isin([ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE]), item_col]
+                grp.loc[grp["本項調價處置"].isin([ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE]), item_col]
             )
             if item_col in grp.columns
             else ""
@@ -441,10 +468,12 @@ def analyze_backlog(
 
         record: dict[str, Any] = {
             order_col: order_id,
-            "區域(RBU)": grp["_rbu"].iloc[0],
+            "是否可發PI": can_send_pi,
+            "不可發PI原因": block_reason_str,
             "整張訂單PI狀態": pi_status,
             "PI判斷分類": detail_status,
             "訂單調價處置": order_price_action,
+            "區域(RBU)": grp["_rbu"].iloc[0],
             "客戶名稱": grp["Sold-to Name(F)"].dropna().iloc[0]
             if "Sold-to Name(F)" in grp.columns and grp["Sold-to Name(F)"].notna().any()
             else "",
@@ -475,16 +504,23 @@ def analyze_backlog(
 
     order_summary = pd.DataFrame(order_records)
 
-    sort_rank = {
-        "全部無交期": 0,
+    # 排序：可發PI（立即放行）最優先 -> 不可發PI（先交期已齊需改價，再缺交期）-> 已發PI（無須再發）
+    release_rank = {
+        RELEASE_CAN_SEND: 0,
+        RELEASE_BLOCKED: 1,
+        RELEASE_ALREADY_SENT: 2,
+    }
+    detail_rank = {
+        "停發日起回覆(全有交期)": 0,
         "部分有交期": 1,
-        "停發日起回覆(全有交期)": 2,
+        "全部無交期": 2,
         "全部有交期": 3,
     }
-    order_summary["_sort_rank"] = order_summary["PI判斷分類"].map(sort_rank)
+    order_summary["_rrank"] = order_summary["是否可發PI"].map(release_rank)
+    order_summary["_drank"] = order_summary["PI判斷分類"].map(detail_rank)
     order_summary = (
-        order_summary.sort_values(["_sort_rank", order_col], ascending=[True, True])
-        .drop(columns=["_sort_rank"])
+        order_summary.sort_values(["_rrank", "_drank", order_col], ascending=[True, True, True])
+        .drop(columns=["_rrank", "_drank"])
         .reset_index(drop=True)
     )
 
@@ -494,6 +530,8 @@ def analyze_backlog(
     # 將訂單層級判斷回填到明細表
     merge_cols = [
         order_col,
+        "是否可發PI",
+        "不可發PI原因",
         "整張訂單PI狀態",
         "PI判斷分類",
         "訂單調價處置",
@@ -529,7 +567,9 @@ def analyze_backlog(
     price_action_cols = [
         c
         for c in [
-            "調價處置",
+            "是否可發PI",
+            "不可發PI原因",
+            "本項調價處置",
             "調價規則明細",
             "整張訂單PI狀態",
             "區域(RBU)",
@@ -553,9 +593,9 @@ def analyze_backlog(
         if c in detail_df.columns
     ]
     price_action_df = detail_df.loc[
-        detail_df["調價處置"].isin([ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE, ACTION_PENDING])
+        detail_df["本項調價處置"].isin([ACTION_REPRICE, ACTION_EXTEND_OR_REPRICE, ACTION_PENDING])
     ][price_action_cols].copy()
-    price_action_df["_arank"] = price_action_df["調價處置"].map(action_rank)
+    price_action_df["_arank"] = price_action_df["本項調價處置"].map(action_rank)
     price_action_df = (
         price_action_df.sort_values(["_arank", order_col], ascending=[True, True])
         .drop(columns=["_arank"])
@@ -573,6 +613,8 @@ def analyze_backlog(
         "excluded_rows": excluded_count,
         "valid_line_items": int(len(detail_df)),
         "total_orders": int(len(order_summary)),
+        "can_send_pi_orders": int((order_summary["是否可發PI"] == RELEASE_CAN_SEND).sum()),
+        "blocked_pi_orders": int((order_summary["是否可發PI"] == RELEASE_BLOCKED).sum()),
         "issued_orders": int((order_summary["整張訂單PI狀態"] == "已發PI").sum()),
         "unissued_orders": int((order_summary["整張訂單PI狀態"] == "未發PI").sum()),
         "all_missing_orders": int((order_summary["PI判斷分類"] == "全部無交期").sum()),
@@ -585,11 +627,11 @@ def analyze_backlog(
         "unfixed_orders": int(len(unfixed_orders)),
         "unfixed_line_items": int((detail_df["Fix鎖定狀態"] == "有交期但未鎖定").sum()),
         # 2027 調價與效期統計（Line item & 訂單層級）
-        "reprice_items": int((detail_df["調價處置"] == ACTION_REPRICE).sum()),
-        "extend_quote_items": int((detail_df["調價處置"] == ACTION_EXTEND_OR_REPRICE).sum()),
-        "pending_price_items": int((detail_df["調價處置"] == ACTION_PENDING).sum()),
-        "applied_new_price_items": int((detail_df["調價處置"] == ACTION_APPLIED_NEW).sum()),
-        "keep_old_price_items": int((detail_df["調價處置"] == ACTION_KEEP_OLD).sum()),
+        "reprice_items": int((detail_df["本項調價處置"] == ACTION_REPRICE).sum()),
+        "extend_quote_items": int((detail_df["本項調價處置"] == ACTION_EXTEND_OR_REPRICE).sum()),
+        "pending_price_items": int((detail_df["本項調價處置"] == ACTION_PENDING).sum()),
+        "applied_new_price_items": int((detail_df["本項調價處置"] == ACTION_APPLIED_NEW).sum()),
+        "keep_old_price_items": int((detail_df["本項調價處置"] == ACTION_KEEP_OLD).sum()),
         "reprice_orders": int((order_summary["需改新價項數"] > 0).sum()),
         "extend_quote_orders": int((order_summary["需延長效期項數"] > 0).sum()),
         "action_needed_orders": int(
@@ -655,7 +697,11 @@ def _write_df_to_sheet(
                 cell.alignment = Alignment(horizontal="left", vertical="center")
 
             if col_idx in hl_indices and isinstance(cell_val, str):
-                if cell_val in ("未發PI", ACTION_REPRICE, "需改新價 + 需延長效期"):
+                if cell_val == RELEASE_CAN_SEND:
+                    cell.fill = FILL_CAN_SEND
+                    cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="1F4E78")
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif cell_val in ("未發PI", RELEASE_BLOCKED, ACTION_REPRICE, "需改新價 + 需延長效期"):
                     cell.fill = FILL_UNISSUED
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="9C0006")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -667,7 +713,7 @@ def _write_df_to_sheet(
                     cell.fill = FILL_WARN
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="7F6000")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif cell_val in ("已發PI", ACTION_APPLIED_NEW, ACTION_KEEP_OLD):
+                elif cell_val in ("已發PI", RELEASE_ALREADY_SENT, ACTION_APPLIED_NEW, ACTION_KEEP_OLD):
                     cell.fill = FILL_ISSUED
                     cell.font = Font(name="Microsoft JhengHei", size=10, bold=True, color="274E13")
                     cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -734,9 +780,11 @@ def _build_summary_sheet(
         cell.border = BORDER_CELL
 
     kpi_data = [
+        ("PI放行結論", "可發PI（立即放行）", stats["can_send_pi_orders"], "未發PI、全部有交期且整張單皆免改價"),
+        ("PI放行結論", "不可發PI（攔截待處理）", stats["blocked_pi_orders"], "尚有缺交期，或含需改新價／延長報價效期項次"),
+        ("PI放行結論", "已發PI（無須再發）", stats["issued_orders"], "全有交期且回覆日早於停發日"),
         ("人工PI｜訂單", "有效訂單總數", stats["total_orders"], f"共 {stats['valid_line_items']} 筆 Line item"),
-        ("人工PI｜訂單", "已發PI 訂單數", stats["issued_orders"], "全部有交期且回覆日早於停發日"),
-        ("人工PI｜訂單", "未發PI 訂單數（合計）", stats["unissued_orders"], "缺交期或停發日(含)起回覆，詳見「未發PI清單」"),
+        ("人工PI｜訂單", "未發PI 訂單數（合計）", stats["unissued_orders"], "可發PI + 不可發PI，詳見「未發PI清單」"),
         ("未發PI細分", "  └ 全部無交期", stats["all_missing_orders"], "整張訂單皆尚未回覆交期"),
         ("未發PI細分", "  └ 部分有交期", stats["partial_missing_orders"], "部分 Line item 已押交期、部分缺交期"),
         (
@@ -785,8 +833,10 @@ def _build_summary_sheet(
                 FONT_BOLD
                 if row_data[1]
                 in (
+                    "可發PI（立即放行）",
+                    "不可發PI（攔截待處理）",
+                    "已發PI（無須再發）",
                     "未發PI 訂單數（合計）",
-                    "已發PI 訂單數",
                     "需改新價（無報價單）",
                     "需延長報價效期 / 改新價（有報價單）",
                 )
@@ -796,11 +846,13 @@ def _build_summary_sheet(
             if c_idx == 3:
                 cell.number_format = "#,##0"
                 cell.alignment = Alignment(horizontal="right", vertical="center")
-            if row_data[1] in ("未發PI 訂單數（合計）", "需改新價（無報價單）"):
+            if row_data[1] == "可發PI（立即放行）":
+                cell.fill = FILL_CAN_SEND
+            elif row_data[1] in ("不可發PI（攔截待處理）", "未發PI 訂單數（合計）", "需改新價（無報價單）"):
                 cell.fill = FILL_UNISSUED
             elif row_data[1] == "需延長報價效期 / 改新價（有報價單）":
                 cell.fill = FILL_EXTEND
-            elif row_data[1] == "已發PI 訂單數":
+            elif row_data[1] == "已發PI（無須再發）":
                 cell.fill = FILL_ISSUED
             elif row_data[1] in ("待回單 / 待查效期", "Fix 未鎖定訂單數") and row_data[2] > 0:
                 cell.fill = FILL_WARN
@@ -822,28 +874,28 @@ def build_report_workbook(result: dict[str, Any]) -> openpyxl.Workbook:
     _write_df_to_sheet(
         ws_unissued,
         result["unissued_orders"],
-        highlight_cols=["整張訂單PI狀態", "訂單調價處置"],
+        highlight_cols=["是否可發PI", "整張訂單PI狀態", "訂單調價處置"],
     )
 
     ws_price = wb.create_sheet("需改新價與效期延長清單")
     _write_df_to_sheet(
         ws_price,
         result["price_action_df"],
-        highlight_cols=["調價處置", "整張訂單PI狀態"],
+        highlight_cols=["是否可發PI", "本項調價處置", "整張訂單PI狀態"],
     )
 
     ws_orders = wb.create_sheet("全部訂單彙總")
     _write_df_to_sheet(
         ws_orders,
         result["order_summary"],
-        highlight_cols=["整張訂單PI狀態", "訂單調價處置"],
+        highlight_cols=["是否可發PI", "整張訂單PI狀態", "訂單調價處置"],
     )
 
     ws_detail = wb.create_sheet("原始明細_含PI與調價狀態")
     _write_df_to_sheet(
         ws_detail,
         result["detail_df"],
-        highlight_cols=["整張訂單PI狀態", "訂單調價處置", "調價處置"],
+        highlight_cols=["是否可發PI", "整張訂單PI狀態", "訂單調價處置", "本項調價處置"],
     )
     return wb
 
@@ -921,7 +973,8 @@ def main() -> None:
     print(f"來源檔案：{s['source_file']}（工作表：{s['sheet_name']}）")
     print(f"停止自動發PI起日：{s['auto_pi_stop_date'] or '未啟用'} ｜ 排除非訂單列：{s['excluded_rows']} 筆")
     print(f"有效訂單總數：{s['total_orders']} 張（{s['valid_line_items']} 筆 Line item）")
-    print(f"  [人工PI] 已發PI：{s['issued_orders']} 張 ｜ 未發PI：{s['unissued_orders']} 張（全無 {s['all_missing_orders']} / 部分 {s['partial_missing_orders']} / 停發日起 {s['after_stop_date_orders']}）")
+    print(f"  [PI放行結論] 可發PI：{s['can_send_pi_orders']} 張 ｜ 不可發PI：{s['blocked_pi_orders']} 張 ｜ 已發PI（無須再發）：{s['issued_orders']} 張")
+    print(f"  [人工PI細分] 未發PI合計：{s['unissued_orders']} 張（全無 {s['all_missing_orders']} / 部分 {s['partial_missing_orders']} / 停發日起 {s['after_stop_date_orders']}）")
     print(
         f"  [2027調價] 需改新價：{s['reprice_items']} 筆（{s['reprice_orders']} 張單） ｜ "
         f"需延長效期/改新價：{s['extend_quote_items']} 筆（{s['extend_quote_orders']} 張單） ｜ "
