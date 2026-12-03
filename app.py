@@ -16,6 +16,7 @@ import check_pi_status
 if not hasattr(check_pi_status, "DUAL_LOGIC_VERSION"):
     check_pi_status = importlib.reload(check_pi_status)
 
+DUAL_LOGIC_VERSION = check_pi_status.DUAL_LOGIC_VERSION
 ACTION_APPLIED_NEW = check_pi_status.ACTION_APPLIED_NEW
 ACTION_EXTEND_OR_REPRICE = check_pi_status.ACTION_EXTEND_OR_REPRICE
 ACTION_PENDING = check_pi_status.ACTION_PENDING
@@ -69,9 +70,11 @@ def run_cached_analysis(
     manual_log_sheet: str | None = None,
     manual_order_col: str | None = None,
     manual_item_col: str | None = None,
+    logic_version: str = DUAL_LOGIC_VERSION,
 ) -> tuple[dict, bytes]:
-    """快取雙檔分析結果與報表位元組，避免篩選操作重複解析檔案。"""
-    result = analyze_backlog(
+    """快取雙檔分析結果與報表位元組（綁定 logic_version，避免版本更新時命中舊快取）。"""
+    _ = logic_version
+    result = check_pi_status.analyze_backlog(
         excel_source=BytesIO(file_bytes),
         sheet_name=sheet_name or None,
         order_col=order_col,
@@ -91,7 +94,7 @@ def run_cached_analysis(
         manual_item_col=manual_item_col or None,
         manual_log_name=manual_log_name,
     )
-    report_bytes = export_report_bytes(result)
+    report_bytes = check_pi_status.export_report_bytes(result)
     return result, report_bytes
 
 
@@ -228,7 +231,7 @@ if uploaded_file is None:
 
 try:
     with st.spinner("正在解析 Excel 並計算雙軌人工 PI 放行狀態與 2027 調價規則..."):
-        result, report_bytes = run_cached_analysis(
+        analysis_kwargs = dict(
             file_bytes=uploaded_file.getvalue(),
             file_name=uploaded_file.name,
             sheet_name=sheet_name or None,
@@ -247,7 +250,14 @@ try:
             manual_log_sheet=manual_log_sheet,
             manual_order_col=manual_order_col,
             manual_item_col=manual_item_col,
+            logic_version=DUAL_LOGIC_VERSION,
         )
+        result, report_bytes = run_cached_analysis(**analysis_kwargs)
+        # 雙重防護：若 Streamlit Cloud 熱重載仍命中舊結構快取，自動清空並強制重算
+        if "line_item_todo_df" not in result or "item_can_send_count" not in result.get("stats", {}):
+            run_cached_analysis.clear()
+            check_pi_status = importlib.reload(check_pi_status)
+            result, report_bytes = run_cached_analysis(**analysis_kwargs)
 except Exception as exc:
     st.error(f"檔案解析失敗：{exc}")
     st.stop()
