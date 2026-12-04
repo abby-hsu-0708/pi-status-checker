@@ -412,7 +412,7 @@
             <tr>
               <td><strong>可否發PI_逐項(By Line Item)</strong></td>
               <td>邏輯一｜逐項放行（一般客戶）</td>
-              <td>一般客戶／經銷商適用。僅看本筆 Line item 自身狀態：本項未發過 PI、有確認交期且免改價即判定「可發PI」，不受同訂單其他項次缺交期或需改價影響。</td>
+              <td>一般客戶／經銷商適用。完全以單筆 Line item 獨立判斷：本項有交期且 Response Date &lt; 停發日（預設 12/1）直接判定「已發Auto PI（無須再發）」；12/1 起已登錄紀錄表判定「已發人工PI（無須再發）」；其餘未發項只要本項有交期且免改價即判定「可發PI」，不受同單其他項影響。</td>
             </tr>
             <tr>
               <td><strong>不可發PI原因_逐項</strong></td>
@@ -422,7 +422,7 @@
             <tr>
               <td><strong>可否發PI_整單(直客全項齊發)</strong></td>
               <td>邏輯二｜整單齊發（直客）</td>
-              <td>直客適用。須待整張訂單所有尚未發送的項次全部有確認交期且全數免改價，才判定「可發PI」；任一未發項缺交期或需改價即判定「不可發PI」。</td>
+              <td>直客適用。須整張單全項有交期且全數 Response Date &lt; 停發日才判「已發Auto PI（無須再發）」；其餘須待整張單所有尚未發送項次全有交期且全免改價才判「可發PI」，任一未發項缺交期或需改價即判「不可發PI」。</td>
             </tr>
             <tr>
               <td><strong>不可發PI原因_整單</strong></td>
@@ -881,9 +881,9 @@
     const COL_ORDER_BLOCK_REASON = "不可發PI原因_整單";
 
     const FIELD_GUIDE_ROWS = [
-      [COL_ITEM_RELEASE, "邏輯一｜逐項放行（By Line Item）", "一般客戶／經銷商適用。僅看本筆 Line item 自身狀態：本項未發過 PI、本項有確認交期且免改價即判定「可發PI」，不受同訂單其他項次缺交期或需改價影響。"],
+      [COL_ITEM_RELEASE, "邏輯一｜逐項放行（By Line Item）", "一般客戶／經銷商適用。完全以單筆 Line item 獨立判斷：本項有交期且 Response Date < 停發日（預設 12/1）直接判定「已發Auto PI（無須再發）」；12/1 起已登錄紀錄表判定「已發人工PI（無須再發）」；其餘未發項只要本項有交期且免改價即判定「可發PI」，不受同單其他項影響。"],
       [COL_ITEM_BLOCK_REASON, "邏輯一｜逐項放行（By Line Item）", "列出本筆 Line item 無法發 PI 的具體原因（本項缺交期／本項需改新價／本項需延長報價效期／本項待查報價效期）。"],
-      [COL_ORDER_RELEASE, "邏輯二｜整單齊發（直客全項齊發）", "直客適用。須待整張訂單所有尚未發送的項次全部有確認交期且全數免改價，才判定「可發PI」；只要同單有任一未發項缺交期或需改價即判定「不可發PI」。"],
+      [COL_ORDER_RELEASE, "邏輯二｜整單齊發（直客全項齊發）", "直客適用。須整張單全項有交期且全數 Response Date < 停發日才判「已發Auto PI（無須再發）」；其餘須待整張單所有尚未發送項次全有交期且全免改價才判「可發PI」，任一未發項缺交期或需改價即判「不可發PI」。"],
       [COL_ORDER_BLOCK_REASON, "邏輯二｜整單齊發（直客全項齊發）", "彙總整張訂單中尚未發送項次的阻擋原因與項數（例如：整單缺交期 1 項；整單需改新價 1 項）。"],
       ["逐項可發PI項數 / 逐項可發PI_Item", "訂單彙總輔助欄", "顯示該張訂單目前符合「邏輯一（逐項）」可發 PI 的項數與對應 Item 編號。即使整單為「不可發PI」，一般客戶仍可依此欄位先發該些項次。"],
       ["本項人工PI核銷 / 人工PI發送日期", "紀錄表核銷欄", "比對人工 PI 已發送紀錄表（以 SO + Item No. 比對）之結果：Auto PI、已發人工PI、尚未發送；已發者自動排除，避免重複發送。"],
@@ -1128,6 +1128,7 @@
         const confirmIso = normalizeIsoDate(row[cfg.delivCol]);
         const respIso = headers.includes(respCol) ? normalizeIsoDate(row[respCol]) : "";
         const afterStop = Boolean(stopDate && respIso && respIso >= stopDate);
+        const itemIsAutoPi = stopDate ? Boolean(hasDeliv && respIso && respIso < stopDate) : hasDeliv;
         const hasFix = headers.includes(cfg.fixCol) && isNonEmpty(row[cfg.fixCol]) && String(row[cfg.fixCol]).trim().toUpperCase() === "X";
         const unfixedWithDeliv = hasDeliv && !hasFix;
 
@@ -1171,6 +1172,7 @@
           hasDeliv,
           respIso,
           afterStop,
+          itemIsAutoPi,
           hasFix,
           unfixedWithDeliv,
           manualLogged,
@@ -1275,12 +1277,12 @@
         else if (appliedNewCnt > 0) orderPriceAction = ACTION_APPLIED_NEW;
         else orderPriceAction = ACTION_KEEP_OLD;
 
-        // 邏輯一：逐項放行判斷（By Line Item，一般客戶適用，只看本項自己）
+        // 邏輯一：逐項放行判斷（By Line Item，一般客戶適用，完全以本項獨立判斷，包含 Auto PI 認定）
         let itemCanSendCnt = 0;
         let itemBlockedCnt = 0;
         const itemCanSendIds = [];
         for (const item of group) {
-          if (isAutoPi) {
+          if (item.itemIsAutoPi) {
             item.itemCanSendPi = RELEASE_ALREADY_SENT;
             item.itemBlockReason = "";
           } else if (hasManualLog && item.manualLogged) {
@@ -1424,7 +1426,7 @@
         if (hasManualLog) {
           itemManualStatus = o.canSendPi === RELEASE_ALREADY_SENT
             ? "Auto PI"
-            : (rec.manualLogged ? "已發人工PI" : "尚未發送");
+            : (rec.manualLogged ? "已發人工PI" : (rec.itemIsAutoPi ? "Auto PI" : "尚未發送"));
         }
         return {
           ...rec.raw,
@@ -1640,7 +1642,7 @@
         ["邏輯一｜逐項放行(一般客戶)", "逐項不可發PI（Line item 數）", s.itemBlockedCount, `涉及 ${s.itemBlockedOrders} 張訂單｜本項缺交期，或本項需改新價／延長效期／待查效期`],
         ["邏輯一｜逐項放行(一般客戶)", "逐項可發但整單被擋（差異筆數）", s.diffCanSendItems, `涉及 ${s.diffCanSendOrders} 張訂單｜一般客戶可先發這些項次；直客須等整單其餘項次齊發`],
         ["邏輯一｜逐項放行(一般客戶)", "已發人工PI（Line item 數）", s.itemManualSentCount, "紀錄表已核銷項次（無須再發）"],
-        ["邏輯一｜逐項放行(一般客戶)", "已發Auto PI（Line item 數）", s.itemAutoSentCount, "停發日前整張單全有交期（系統自動發送，無須再發）"],
+        ["邏輯一｜逐項放行(一般客戶)", "已發Auto PI（Line item 數）", s.itemAutoSentCount, "本項有交期且 Response Date < 停發日（系統自動發送，無須再發）"],
         ["邏輯二｜整單齊發(直客)", "整單可發PI（訂單張數）", s.canSendPiOrders, "尚有未發項次、且整張單所有未發項次皆有交期並全免改價"],
         ["邏輯二｜整單齊發(直客)", "整單不可發PI（訂單張數）", s.blockedPiOrders, "整張單任一未發項次缺交期，或含需改新價／延長報價效期"],
         ["邏輯二｜整單齊發(直客)", "整單已發人工PI（訂單張數）", s.manualSentOrders, `紀錄表全項核銷（另 ${s.partialManualSentOrders} 張為部分已發人工PI）`],

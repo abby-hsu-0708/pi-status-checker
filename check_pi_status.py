@@ -73,7 +73,7 @@ ACTION_APPLIED_NEW = "免改價（已套用新價）"
 ACTION_KEEP_OLD = "免改價（維持舊價 / 報價價）"
 
 # PI 放行狀態常數與雙邏輯欄名常數
-DUAL_LOGIC_VERSION = "2.0"
+DUAL_LOGIC_VERSION = "2.1"
 RELEASE_CAN_SEND = "可發PI"
 RELEASE_BLOCKED = "不可發PI"
 RELEASE_ALREADY_SENT = "已發Auto PI（無須再發）"
@@ -89,7 +89,7 @@ FIELD_GUIDE_ROWS = [
     (
         COL_ITEM_RELEASE,
         "邏輯一｜逐項放行（By Line Item）",
-        "一般客戶／經銷商適用。僅看本筆 Line item 自身狀態：本項未發過 PI、本項有確認交期且免改價即判定「可發PI」，不受同訂單其他項次缺交期或需改價影響。",
+        "一般客戶／經銷商適用。完全以單筆 Line item 獨立判斷：本項有交期且 Response Date < 停發日（預設 12/1）直接判定「已發Auto PI（無須再發）」；12/1 起已登錄紀錄表判定「已發人工PI（無須再發）」；其餘未發項只要本項有交期且免改價即判定「可發PI」，不受同單其他項影響。",
     ),
     (
         COL_ITEM_BLOCK_REASON,
@@ -99,7 +99,7 @@ FIELD_GUIDE_ROWS = [
     (
         COL_ORDER_RELEASE,
         "邏輯二｜整單齊發（直客全項齊發）",
-        "直客適用。須待整張訂單所有尚未發送的項次全部有確認交期且全數免改價，才判定「可發PI」；只要同單有任一未發項缺交期或需改價即判定「不可發PI」。",
+        "直客適用。須整張單全項有交期且全數 Response Date < 停發日才判「已發Auto PI（無須再發）」；其餘須待整張單所有尚未發送項次全有交期且全免改價才判「可發PI」，任一未發項缺交期或需改價即判「不可發PI」。",
     ),
     (
         COL_ORDER_BLOCK_REASON,
@@ -581,6 +581,11 @@ def analyze_backlog(
     df["_after_stop"] = (
         df["_resp_dt"].notna() & (df["_resp_dt"] >= stop_ts) if stop_ts is not None else False
     )
+    df["_item_is_auto_pi"] = (
+        df["_has_deliv"] & df["_resp_dt"].notna() & (df["_resp_dt"] < stop_ts)
+        if stop_ts is not None
+        else df["_has_deliv"]
+    )
     if fix_col in df.columns:
         df["_has_fix"] = df[fix_col].apply(
             lambda v: _is_non_empty(v) and str(v).strip().upper() == "X"
@@ -703,11 +708,11 @@ def analyze_backlog(
         else:
             order_price_action = ACTION_KEEP_OLD
 
-        # 逐項放行判斷（By Line Item：一般客戶適用，只看本項自己，不管同單其他項）
+        # 逐項放行判斷（By Line Item：一般客戶適用，完全以本項獨立判斷，包含 Auto PI 認定）
         item_can_send_list: list[str] = []
         item_block_reason_list: list[str] = []
         for idx_row, item_row in grp.iterrows():
-            if is_auto_pi:
+            if bool(item_row["_item_is_auto_pi"]):
                 item_can_send_list.append(RELEASE_ALREADY_SENT)
                 item_block_reason_list.append("")
             elif has_manual_log and bool(item_row["_manual_logged"]):
@@ -937,7 +942,7 @@ def analyze_backlog(
         detail_df["本項人工PI核銷"] = detail_df.apply(
             lambda r: "Auto PI"
             if r[COL_ORDER_RELEASE] == RELEASE_ALREADY_SENT
-            else ("已發人工PI" if r["_manual_logged"] else "尚未發送"),
+            else ("已發人工PI" if r["_manual_logged"] else ("Auto PI" if r["_item_is_auto_pi"] else "尚未發送")),
             axis=1,
         )
         detail_df["人工PI發送日期"] = detail_df["_manual_sent_date"]
@@ -951,7 +956,7 @@ def analyze_backlog(
         axis=1,
     )
     helper_cols = [
-        "_has_deliv", "_confirm_dt", "_resp_dt", "_after_stop", "_has_fix",
+        "_has_deliv", "_confirm_dt", "_resp_dt", "_after_stop", "_item_is_auto_pi", "_has_fix",
         "_unfixed_with_deliv", "_rbu", "_order_dt", "_pricing_dt", "_need_dt",
         "_has_quote", "_quote_valid_dt", "_manual_logged", "_manual_sent_date",
     ]
@@ -1299,7 +1304,7 @@ def _build_summary_sheet(
             "邏輯一｜逐項放行(一般客戶)",
             "已發Auto PI（Line item 數）",
             stats["item_auto_sent_count"],
-            "停發日前整張單全有交期（系統自動發送，無須再發）",
+            "本項有交期且 Response Date < 停發日（系統自動發送，無須再發）",
         ),
         (
             "邏輯二｜整單齊發(直客)",

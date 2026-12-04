@@ -12,8 +12,8 @@ import streamlit as st
 
 import check_pi_status
 
-# 防止 Streamlit Cloud 熱重載時 sys.modules 仍快取舊版 check_pi_status 模組導致 ImportError
-if not hasattr(check_pi_status, "DUAL_LOGIC_VERSION"):
+# 防止 Streamlit Cloud 熱重載時 sys.modules 仍快取舊版 check_pi_status 模組導致沿用舊邏輯
+if getattr(check_pi_status, "DUAL_LOGIC_VERSION", None) != "2.1":
     check_pi_status = importlib.reload(check_pi_status)
 
 DUAL_LOGIC_VERSION = check_pi_status.DUAL_LOGIC_VERSION
