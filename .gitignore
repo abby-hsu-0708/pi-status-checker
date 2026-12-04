@@ -7,8 +7,12 @@ __pycache__/
 # 機密與業務資料檔案（嚴禁推送至 GitHub）
 *.xlsx
 *.xls
+*.pdf
 *.csv
 ~$*.xlsx
+~$*.xls
+pi_local_config.json
+PI產出*/
 .env
 .streamlit/secrets.toml
 

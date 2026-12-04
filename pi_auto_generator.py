@@ -1,0 +1,1192 @@
+"""自動製作客戶別人工 PI（Excel COM 套表 + PDF 匯出）並建立 Classic Outlook 草稿工具。
+
+設計原則：
+1. 完全承接 `check_pi_status.py` 之逐項放行邏輯（By Line Item：`可否發PI_逐項(By Line Item) == "可發PI"`），
+   已自動排除 11/30 前 Auto PI、人工 PI 紀錄表已核銷項次、缺交期項次，以及 2027 需改新價／需延長效期項次。
+2. 每個客戶自動掃描 `PI weekly\\<客戶資料夾>` 內檔名日期（YYYYMMDD）最新之 `.xls` / `.xlsx` 範本，
+   僅唯讀複製並替換明細區，保留原表頭、Logo、條款頁、格式與頁尾圖片位置，另存新版 `.xls` 並匯出 `.pdf`。
+3. 透過本機 Classic Outlook COM 建立「草稿（Drafts）」（夾帶 PDF 附件、自動帶入 To / CC / 主旨 / 公版英文內文，
+   並保留使用者 Outlook 預設簽名檔）；本程式預設絕不自動寄出，避免誤寄風險。
+4. 同步產出「待回寫人工 PI 紀錄表」清單（對齊 `for vlookup / 發送日期 / SO / Item No.` 格式），方便寄信後回貼核銷。
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import date, datetime
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from typing import Any
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+import pandas as pd
+
+import check_pi_status as cps
+
+
+DEFAULT_CONFIG_JSON = "pi_local_config.json"
+DEFAULT_CONFIG_XLSX = "PI自動產檔設定表.xlsx"
+
+DEFAULT_EMAIL_BODY_LINES = [
+    "Dear all,",
+    "",
+    "Please find the attached Order Confirmation for your reference.",
+    "In the meantime, you can check the delivery date via E-order.",
+    'For any orders still marked as "To Be Confirmed," the delivery date will be updated daily.',
+    "Thank you.",
+]
+
+FILL_HEADER = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+FILL_OK = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
+FILL_WARN = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+FILL_ERR = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+FONT_HEADER = Font(name="Microsoft JhengHei", size=10, bold=True, color="FFFFFF")
+FONT_BODY = Font(name="Microsoft JhengHei", size=10)
+FONT_BOLD = Font(name="Microsoft JhengHei", size=10, bold=True)
+THIN_SIDE = Side(border_style="thin", color="D9D9D9")
+BORDER_CELL = Border(left=THIN_SIDE, right=THIN_SIDE, top=THIN_SIDE, bottom=THIN_SIDE)
+
+
+def _run_powershell_script(ps_code: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """以暫存檔執行 PowerShell COM 腳本並以 UTF-8 JSON 交換資料，避免命令列跳脫與編碼問題。"""
+    with tempfile.TemporaryDirectory(prefix="pi_auto_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        ps_file = tmp_path / "run.ps1"
+        in_file = tmp_path / "input.json"
+        out_file = tmp_path / "output.json"
+
+        if payload is not None:
+            in_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        wrapped = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+            f"$InputJsonPath = '{str(in_file)}'\n"
+            f"$OutputJsonPath = '{str(out_file)}'\n"
+            + ps_code
+        )
+        # 以 UTF-8 BOM 寫入 .ps1，確保 Windows PowerShell 5.1 正確解析中文路徑與字元
+        ps_file.write_bytes(b"\xef\xbb\xbf" + wrapped.encode("utf-8"))
+
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_file)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"PowerShell COM 執行失敗（exit={proc.returncode}）：{err_msg}")
+
+        if out_file.exists():
+            raw = out_file.read_text(encoding="utf-8-sig").strip()
+            return json.loads(raw) if raw else {}
+        return {"stdout": proc.stdout}
+
+
+def _extract_date_token(stem: str) -> str:
+    """從檔名擷取最後一組 YYYYMMDD 日期，無則回傳空字串。"""
+    matches = re.findall(r"(20\d{6})", stem)
+    return matches[-1] if matches else ""
+
+
+def find_latest_client_template(client_dir: Path) -> Path | None:
+    """在客戶資料夾中尋找日期最新（優先檔名 YYYYMMDD，其次修改時間）的 .xls / .xlsx 範本。"""
+    if not client_dir.exists() or not client_dir.is_dir():
+        return None
+    candidates = [
+        f
+        for f in client_dir.iterdir()
+        if f.is_file()
+        and f.suffix.lower() in (".xls", ".xlsx")
+        and not f.name.startswith("~$")
+    ]
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda p: (_extract_date_token(p.stem) or "00000000", p.stat().st_mtime),
+        reverse=True,
+    )
+    return candidates[0]
+
+
+def build_target_stem(template_stem: str, target_yyyymmdd: str) -> str:
+    """繼承舊範本檔名前綴並替換為目標日期（YYYYMMDD）。"""
+    if re.search(r"20\d{6}", template_stem):
+        # 替換最後一組 8 碼日期
+        parts = list(re.finditer(r"20\d{6}", template_stem))
+        last = parts[-1]
+        return template_stem[: last.start()] + target_yyyymmdd + template_stem[last.end() :]
+    return f"{template_stem}_{target_yyyymmdd}"
+
+
+def resolve_non_conflicting_paths(
+    output_dir: Path, stem: str, ext: str, overwrite: bool = False
+) -> tuple[Path, Path, str]:
+    """避免覆蓋既有檔案；若同名已存在且未啟用 overwrite，自動加上 _v2、_v3 流水號。"""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    xls_path = output_dir / f"{stem}{ext}"
+    pdf_path = output_dir / f"{stem}.pdf"
+    if overwrite or (not xls_path.exists() and not pdf_path.exists()):
+        return xls_path, pdf_path, stem
+
+    ver = 2
+    while True:
+        v_stem = f"{stem}_v{ver}"
+        v_xls = output_dir / f"{v_stem}{ext}"
+        v_pdf = output_dir / f"{v_stem}.pdf"
+        if not v_xls.exists() and not v_pdf.exists():
+            return v_xls, v_pdf, v_stem
+        ver += 1
+
+
+def scan_outlook_sent_pi_recipients(max_scan: int = 800) -> dict[str, dict[str, Any]]:
+    """唯讀掃描本機 Classic Outlook 已寄件備份中最近寄出的 PI 信件，擷取各客戶 To / CC。"""
+    ps_code = r"""
+$outlook = New-Object -ComObject Outlook.Application
+$ns = $outlook.GetNamespace("MAPI")
+$sent = $ns.GetDefaultFolder(5)
+$items = $sent.Items
+$items.Sort("[SentOn]", $true)
+
+$found = @{}
+$scanned = 0
+foreach ($item in $items) {
+    $scanned++
+    if ($scanned -gt $MAX_SCAN) { break }
+    if ($item.Class -ne 43) { continue }
+    $subj = [string]$item.Subject
+    if ($subj -match "^PI[-_ ]+(.+?)_(20\d{6})") {
+        $custKey = $matches[1].Trim()
+        $normKey = ($custKey -replace "[^A-Za-z0-9]", "").ToLower()
+        if (-not $found.ContainsKey($normKey)) {
+            $toList = @()
+            $ccList = @()
+            $toSeen = @{}
+            $ccSeen = @{}
+            $PR_SMTP = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
+            foreach ($r in $item.Recipients) {
+                $addr = [string]$r.Address
+                if ($addr -like "/O=*" -or $addr -like "/o=*") {
+                    $resolved = $null
+                    try {
+                        if ($r.AddressEntry) {
+                            $resolved = $r.AddressEntry.PropertyAccessor.GetProperty($PR_SMTP)
+                        }
+                    } catch {}
+                    if (-not $resolved) {
+                        try {
+                            $ex = $r.AddressEntry.GetExchangeUser()
+                            if ($ex -and $ex.PrimarySmtpAddress) { $resolved = [string]$ex.PrimarySmtpAddress }
+                        } catch {}
+                    }
+                    if (-not $resolved) {
+                        try {
+                            $dl = $r.AddressEntry.GetExchangeDistributionList()
+                            if ($dl -and $dl.PrimarySmtpAddress) { $resolved = [string]$dl.PrimarySmtpAddress }
+                        } catch {}
+                    }
+                    if ($resolved) { $addr = [string]$resolved }
+                }
+                $addr = $addr.Trim()
+                $key = $addr.ToLower()
+                if (-not $addr) { continue }
+                if ($r.Type -eq 1 -and -not $toSeen.ContainsKey($key)) {
+                    $toSeen[$key] = $true
+                    $toList += $addr
+                } elseif ($r.Type -eq 2 -and -not $ccSeen.ContainsKey($key)) {
+                    $ccSeen[$key] = $true
+                    $ccList += $addr
+                }
+            }
+            $found[$normKey] = @{
+                raw_key   = $custKey
+                subject   = $subj
+                sent_on   = $item.SentOn.ToString("yyyy-MM-dd HH:mm")
+                to_email  = ($toList -join "; ")
+                cc_email  = ($ccList -join "; ")
+            }
+        }
+    }
+}
+$found | ConvertTo-Json -Depth 5 | Set-Content -Path $OutputJsonPath -Encoding UTF8
+""".replace("$MAX_SCAN", str(int(max_scan)))
+    return _run_powershell_script(ps_code)
+
+
+def _norm_key(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _extract_pi_prefix_from_stem(stem: str) -> str:
+    """從範本檔名（例如 PI-ClientA_20261204）擷取客戶前綴字串。"""
+    m = re.match(r"^PI[-_ ]+(.+?)_20\d{6}", stem, flags=re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def _match_folder_and_outlook(
+    customer_name: str,
+    sold_to_name: str,
+    folder_names: list[str],
+    outlook_map: dict[str, dict[str, Any]],
+    pi_weekly_dir: Path | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """依正規化客戶簡稱、範本檔名前綴與前綴相似度比對 PI weekly 子資料夾與 Outlook 歷史寄信紀錄。"""
+    candidates = [customer_name, sold_to_name]
+    folder_norm = {f: _norm_key(f) for f in folder_names}
+
+    matched_folder = ""
+    for cand in candidates:
+        cn = _norm_key(cand)
+        if not cn:
+            continue
+        for fname, fn in folder_norm.items():
+            if fn == cn:
+                matched_folder = fname
+                break
+        if matched_folder:
+            break
+    if not matched_folder:
+        for cand in candidates:
+            cn = _norm_key(cand)
+            if len(cn) < 3:
+                continue
+            for fname, fn in folder_norm.items():
+                if len(fn) >= 3 and (fn in cn or cn in fn):
+                    matched_folder = fname
+                    break
+            if matched_folder:
+                break
+
+    # 若已找到資料夾，先擷取其最新範本檔名前綴（與 Outlook 主旨一致度最高）
+    tpl_prefix = ""
+    if matched_folder and pi_weekly_dir is not None:
+        latest_tpl = find_latest_client_template(pi_weekly_dir / matched_folder)
+        if latest_tpl:
+            tpl_prefix = _extract_pi_prefix_from_stem(latest_tpl.stem)
+
+    # 比對 Outlook 紀錄
+    matched_mail = None
+    search_keys = [
+        _norm_key(tpl_prefix),
+        _norm_key(matched_folder),
+        _norm_key(customer_name),
+        _norm_key(sold_to_name),
+    ]
+    for sk in search_keys:
+        if not sk:
+            continue
+        if sk in outlook_map:
+            matched_mail = outlook_map[sk]
+            break
+    if not matched_mail:
+        for sk in search_keys:
+            if len(sk) < 4:
+                continue
+            for ok, ov in outlook_map.items():
+                if sk in ok or ok in sk or (len(sk) >= 5 and len(ok) >= 5 and sk[:4] == ok[:4] and sk[-3:] == ok[-3:]):
+                    matched_mail = ov
+                    break
+            if matched_mail:
+                break
+
+    return matched_folder, matched_mail
+
+
+def init_local_config(
+    pi_weekly_dir: Path,
+    manual_log_path: Path | None,
+    backlog_path: Path | None,
+    config_xlsx_path: Path,
+    config_json_path: Path,
+    op_filter: str | None = None,
+    scan_outlook: bool = True,
+) -> dict[str, Any]:
+    """初始化本機設定檔（pi_local_config.json 與 PI自動產檔設定表.xlsx）。"""
+    if not pi_weekly_dir.exists():
+        raise FileNotFoundError(f"找不到 PI weekly 資料夾：{pi_weekly_dir}")
+
+    # 列出含 .xls / .xlsx 範本的客戶資料夾（排除純清單夾）
+    client_folders: list[str] = []
+    for p in sorted(pi_weekly_dir.iterdir()):
+        if not p.is_dir():
+            continue
+        if re.match(r"^\d{4}", p.name):
+            continue
+        if find_latest_client_template(p) is not None:
+            client_folders.append(p.name)
+
+    outlook_map = scan_outlook_sent_pi_recipients() if scan_outlook else {}
+
+    # 從 Backlog 取得實際 Sold-to pt -> Sold-to Name(F) 對照
+    backlog_cust_map: dict[str, str] = {}
+    if backlog_path and backlog_path.exists():
+        df_b = pd.read_excel(backlog_path).dropna(subset=[cps.DEFAULT_ORDER_COL])
+        if "Sold-to pt" in df_b.columns and "Sold-to Name(F)" in df_b.columns:
+            for code, cname in df_b[["Sold-to pt", "Sold-to Name(F)"]].drop_duplicates().itertuples(index=False, name=None):
+                c_str = str(code).strip()
+                if c_str and c_str.lower() != "nan":
+                    backlog_cust_map[c_str] = str(cname).strip()
+
+    # 從紀錄表的 Master 工作表讀取 PDF 客戶（若存在）
+    master_pdf_rows: dict[str, dict[str, str]] = {}
+    if manual_log_path and manual_log_path.exists():
+        wb_m = openpyxl.load_workbook(manual_log_path, read_only=True, data_only=True)
+        has_master = "Master" in wb_m.sheetnames
+        wb_m.close()
+        if has_master:
+            # 自動找含 Customer Code 的表頭列
+            raw_m = pd.read_excel(manual_log_path, sheet_name="Master", header=None)
+            hdr_idx = 0
+            for idx_r in range(min(5, len(raw_m))):
+                row_txt = " ".join(str(v or "").lower() for v in raw_m.iloc[idx_r].tolist())
+                if "customer code" in row_txt:
+                    hdr_idx = idx_r
+                    break
+            df_m = pd.read_excel(manual_log_path, sheet_name="Master", header=hdr_idx)
+            if "Customer Code" in df_m.columns and "發送方式" in df_m.columns:
+                for _, r in df_m.iterrows():
+                    code = str(r.get("Customer Code", "")).strip()
+                    method = str(r.get("發送方式", "")).strip().upper()
+                    op = str(r.get("OP", "")).strip()
+                    cname = str(r.get("Customer", "")).strip()
+                    if not code or code.lower() == "nan" or method != "PDF":
+                        continue
+                    if op_filter and op.lower() != op_filter.lower():
+                        continue
+                    master_pdf_rows[code] = {"customer": cname, "op": op, "method": method}
+
+    # 合併 Backlog 中的客戶與 Master PDF 客戶：
+    # 1. 所有在 Master 篩出的 PDF 客戶
+    # 2. Backlog 中存在且在 PI weekly 有專屬範本資料夾的客戶（例如未列於 Master 的 PDF 客戶）
+    all_codes: dict[str, dict[str, str]] = {}
+    for code, info in master_pdf_rows.items():
+        all_codes[code] = {
+            "customer": info["customer"],
+            "sold_to": backlog_cust_map.get(code, ""),
+            "op": info["op"],
+            "source": "Master(PDF)",
+        }
+    for code, sold_to in backlog_cust_map.items():
+        if code in all_codes:
+            continue
+        folder, mail_info = _match_folder_and_outlook(
+            sold_to, sold_to, client_folders, outlook_map, pi_weekly_dir=pi_weekly_dir
+        )
+        if folder and mail_info:
+            all_codes[code] = {
+                "customer": folder,
+                "sold_to": sold_to,
+                "op": op_filter or "",
+                "source": "Backlog+PI資料夾+Outlook",
+            }
+
+    records: list[dict[str, Any]] = []
+    for code in sorted(all_codes.keys()):
+        info = all_codes[code]
+        folder, mail_info = _match_folder_and_outlook(
+            info["customer"], info["sold_to"], client_folders, outlook_map, pi_weekly_dir=pi_weekly_dir
+        )
+        latest_tpl = find_latest_client_template(pi_weekly_dir / folder) if folder else None
+        to_email = mail_info["to_email"] if mail_info else ""
+        cc_email = mail_info["cc_email"] if mail_info else ""
+        last_sent = mail_info["sent_on"] if mail_info else ""
+        last_subj = mail_info["subject"] if mail_info else ""
+
+        enabled = "Y" if (folder and latest_tpl and to_email) else "N"
+        note_parts = []
+        if not folder:
+            note_parts.append("找不到對應 PI weekly 資料夾")
+        elif not latest_tpl:
+            note_parts.append("資料夾內無 .xls/.xlsx 範本")
+        if not to_email:
+            note_parts.append("請補填 To_Email")
+        if last_sent:
+            note_parts.append(f"自動同步自 Outlook ({last_sent} {last_subj})")
+
+        records.append(
+            {
+                "啟用自動產檔(Y/N)": enabled,
+                "Customer Code": code,
+                "客戶簡稱": info["customer"],
+                "Sold-to Name(F)": info["sold_to"],
+                "PI資料夾名稱": folder,
+                "最新範本參考": latest_tpl.name if latest_tpl else "",
+                "To_Email": to_email,
+                "CC_Email": cc_email,
+                "OP": info["op"],
+                "來源標記": info["source"],
+                "備註": "；".join(note_parts),
+            }
+        )
+
+    # 寫出 PI自動產檔設定表.xlsx（含使用說明頁）
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "客戶設定"
+    headers = list(records[0].keys()) if records else [
+        "啟用自動產檔(Y/N)", "Customer Code", "客戶簡稱", "Sold-to Name(F)",
+        "PI資料夾名稱", "最新範本參考", "To_Email", "CC_Email", "OP", "來源標記", "備註",
+    ]
+    ws.append(headers)
+    for c_idx in range(1, len(headers) + 1):
+        cell = ws.cell(1, c_idx)
+        cell.fill = FILL_HEADER
+        cell.font = FONT_HEADER
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = BORDER_CELL
+    for r_idx, rec in enumerate(records, start=2):
+        for c_idx, h in enumerate(headers, start=1):
+            cell = ws.cell(r_idx, c_idx, rec[h])
+            cell.font = FONT_BOLD if h in ("啟用自動產檔(Y/N)", "Customer Code") else FONT_BODY
+            cell.border = BORDER_CELL
+            if h == "啟用自動產檔(Y/N)":
+                cell.fill = FILL_OK if rec[h] == "Y" else FILL_WARN
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(len(records) + 1, 1)}"
+    widths = [18, 15, 16, 30, 18, 28, 44, 34, 10, 22, 42]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    ws_guide = wb.create_sheet("設定說明")
+    guide_rows = [
+        ("欄位名稱", "說明"),
+        ("啟用自動產檔(Y/N)", "填入 Y 才會自動製作 PI 與建立 Outlook 草稿；填入 N 則略過該客戶。"),
+        ("Customer Code", "對應 SAP Backlog 的 Sold-to pt 客戶代號（必填，不可重複）。"),
+        ("PI資料夾名稱", "對應 PI weekly 資料夾內的子資料夾名稱，程式會自動抓取該夾內最新日期 .xls 範本。"),
+        ("To_Email / CC_Email", "多組 Email 請使用半形分號「;」分隔。可隨時手動修改，無須改程式碼。"),
+        ("安全機制", "本工具僅建立 Outlook 草稿（Drafts），絕不會自動寄出；請於 Outlook 草稿匣確認無誤後再寄送。"),
+    ]
+    for r_idx, (k, v) in enumerate(guide_rows, start=1):
+        ws_guide.cell(r_idx, 1, k).font = FONT_HEADER if r_idx == 1 else FONT_BOLD
+        ws_guide.cell(r_idx, 2, v).font = FONT_HEADER if r_idx == 1 else FONT_BODY
+        if r_idx == 1:
+            ws_guide.cell(r_idx, 1).fill = FILL_HEADER
+            ws_guide.cell(r_idx, 2).fill = FILL_HEADER
+        ws_guide.cell(r_idx, 1).border = BORDER_CELL
+        ws_guide.cell(r_idx, 2).border = BORDER_CELL
+    ws_guide.column_dimensions["A"].width = 24
+    ws_guide.column_dimensions["B"].width = 86
+
+    wb.save(config_xlsx_path)
+
+    local_cfg = {
+        "pi_weekly_dir": str(pi_weekly_dir),
+        "manual_log_path": str(manual_log_path) if manual_log_path else "",
+        "config_xlsx_path": str(config_xlsx_path),
+        "save_into_client_folder": True,
+        "create_outlook_drafts": True,
+        "email_body_lines": DEFAULT_EMAIL_BODY_LINES,
+    }
+    config_json_path.write_text(json.dumps(local_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return {
+        "config_xlsx": str(config_xlsx_path),
+        "config_json": str(config_json_path),
+        "total_clients": len(records),
+        "enabled_clients": sum(1 for r in records if r["啟用自動產檔(Y/N)"] == "Y"),
+    }
+
+
+def load_client_directory(config_xlsx_path: Path) -> dict[str, dict[str, str]]:
+    """讀取本機 PI自動產檔設定表.xlsx，回傳 Customer Code -> 設定字典。"""
+    if not config_xlsx_path.exists():
+        raise FileNotFoundError(
+            f"找不到客戶設定表：{config_xlsx_path}。請先執行 --init-config 建立設定表。"
+        )
+    df = pd.read_excel(config_xlsx_path, sheet_name="客戶設定")
+    directory: dict[str, dict[str, str]] = {}
+    for _, r in df.iterrows():
+        code = str(r.get("Customer Code", "")).strip()
+        if not code or code.lower() == "nan":
+            continue
+        directory[code] = {
+            "enabled": str(r.get("啟用自動產檔(Y/N)", "")).strip().upper(),
+            "customer_short": str(r.get("客戶簡稱", "")).strip(),
+            "sold_to_name": str(r.get("Sold-to Name(F)", "")).strip(),
+            "folder_name": str(r.get("PI資料夾名稱", "")).strip(),
+            "to_email": "" if pd.isna(r.get("To_Email")) else str(r.get("To_Email")).strip(),
+            "cc_email": "" if pd.isna(r.get("CC_Email")) else str(r.get("CC_Email")).strip(),
+        }
+    return directory
+
+
+def _batch_generate_pi_files_via_excel_com(jobs: list[dict[str, Any]]) -> dict[str, Any]:
+    """啟動單一 Excel COM 執行個體，批次套表產出 .xls 與 .pdf（保留原格式、Logo 與條款頁）。"""
+    ps_code = r"""
+$payload = Get-Content -Path $InputJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$results = @()
+
+$excel = New-Object -ComObject Excel.Application
+$excel.Visible = $false
+$excel.DisplayAlerts = $false
+$excel.ScreenUpdating = $false
+
+try {
+    foreach ($job in $payload.jobs) {
+        $entry = @{
+            customer_code = $job.customer_code
+            status        = "OK"
+            message       = ""
+            xls_path      = $job.target_xls
+            pdf_path      = $job.target_pdf
+        }
+        try {
+            $outDir = Split-Path -Path $job.target_xls -Parent
+            if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+            Copy-Item -Path $job.template_path -Destination $job.target_xls -Force
+
+            $wb = $excel.Workbooks.Open($job.target_xls, $null, $false)
+            try {
+                $ws = $wb.Worksheets.Item(1)
+                $used = $ws.UsedRange
+                $maxR = [Math]::Min($used.Rows.Count + $used.Row - 1, 250)
+
+                # 1. 動態偵測明細表頭列（A 欄含 Conf. delivery date 且 C 欄含 Sales documents）
+                $headerRow = -1
+                for ($r = 1; $r -le [Math]::Min($maxR, 50); $r++) {
+                    $aTxt = ([string]$ws.Cells.Item($r, 1).Text).Trim().ToLower()
+                    $cTxt = ([string]$ws.Cells.Item($r, 3).Text).Trim().ToLower()
+                    if ($aTxt -like "*delivery date*" -and $cTxt -like "*sales*") {
+                        $headerRow = $r
+                        break
+                    }
+                }
+                if ($headerRow -lt 0) {
+                    throw "範本找不到明細標題列（預期 A 欄含 delivery date、C 欄含 Sales）"
+                }
+
+                # 2. 動態偵測簽名區（含 Authorized 與 Signature 的列）
+                $sigAuthRow = -1
+                for ($r = $headerRow + 1; $r -le $maxR; $r++) {
+                    for ($c = 1; $c -le 12; $c++) {
+                        $t = ([string]$ws.Cells.Item($r, $c).Text).Trim().ToLower()
+                        if ($t -like "*authorized*signature*") {
+                            $sigAuthRow = $r
+                            break
+                        }
+                    }
+                    if ($sigAuthRow -gt 0) { break }
+                }
+                if ($sigAuthRow -lt 0) {
+                    throw "範本找不到表尾簽名列（Authorized Signature）"
+                }
+
+                # 簽名公司名稱列在 Authorized Signature 上方 3 列，其上方保留 2 列空白列
+                $sigCompanyRow = $sigAuthRow - 3
+                $dataStart = $headerRow + 1
+                $dataEnd = $sigCompanyRow - 3
+                if ($dataEnd -lt $dataStart) { $dataEnd = $dataStart }
+
+                $oldCount = $dataEnd - $dataStart + 1
+                $items = @($job.items)
+                $newCount = $items.Count
+                if ($newCount -le 0) { throw "明細筆數為 0" }
+
+                # 3. 保護明細區下方圖片（如第二頁 Logo）：設為 xlMove (2)，避免插入/刪除列時圖片變形
+                foreach ($shp in $ws.Shapes) {
+                    try {
+                        if ($shp.TopLeftCell.Row -gt $dataStart) {
+                            $shp.Placement = 2
+                        }
+                    } catch {}
+                }
+
+                # 4. 動態增刪明細列數，保留第 1 筆明細列之字體、邊框與數字格式
+                if ($newCount -gt $oldCount) {
+                    $diff = $newCount - $oldCount
+                    $ws.Rows.Item($dataStart).Copy() | Out-Null
+                    $ws.Range("$($dataStart + 1):$($dataStart + $diff)").Insert(-4121) | Out-Null
+                } elseif ($newCount -lt $oldCount) {
+                    $delStart = $dataStart + $newCount
+                    $ws.Range("$($delStart):$($dataEnd)").EntireRow.Delete(-4162) | Out-Null
+                }
+
+                # 5. 寫入 9 欄明細資料
+                for ($i = 0; $i -lt $newCount; $i++) {
+                    $rowNum = $dataStart + $i
+                    $it = $items[$i]
+
+                    # A: Conf. delivery date
+                    if ($it.deliv_date) {
+                        $dt = [datetime]::ParseExact($it.deliv_date, "yyyy-MM-dd", $null)
+                        $ws.Cells.Item($rowNum, 1).Value2 = $dt.ToOADate()
+                    } else {
+                        $ws.Cells.Item($rowNum, 1).Value2 = ""
+                    }
+                    # B: PO No.（純文字避免科學記號）
+                    $cPo = $ws.Cells.Item($rowNum, 2)
+                    $cPo.NumberFormat = "@"
+                    $cPo.Value2 = [string]$it.po_no
+                    # C: Sales documents（純文字）
+                    $cSo = $ws.Cells.Item($rowNum, 3)
+                    $cSo.NumberFormat = "@"
+                    $cSo.Value2 = [string]$it.sales_doc
+                    # D: Item
+                    $ws.Cells.Item($rowNum, 4).Value2 = [string]$it.item_no
+                    # E: Material Description
+                    $ws.Cells.Item($rowNum, 5).Value2 = [string]$it.material_desc
+                    # F: Q'ty
+                    $ws.Cells.Item($rowNum, 6).Value2 = [double]$it.qty
+                    # G: Net price
+                    $ws.Cells.Item($rowNum, 7).Value2 = [double]$it.net_price
+                    # H: Net Value
+                    $ws.Cells.Item($rowNum, 8).Value2 = [double]$it.net_value
+                    # I: Cur.
+                    $ws.Cells.Item($rowNum, 9).Value2 = [string]$it.curr
+                }
+
+                # 6. 儲存新版 Excel 並原樣匯出 PDF（0 = xlTypePDF）
+                $wb.Save()
+                $wb.ExportAsFixedFormat(0, $job.target_pdf)
+            } finally {
+                $wb.Close($false)
+            }
+        } catch {
+            $entry.status = "ERROR"
+            $entry.message = $_.Exception.Message
+        }
+        $results += $entry
+    }
+} finally {
+    $excel.Quit()
+    [System.Runtime.Interopservices.Marshal]::ReleaseComObject($excel) | Out-Null
+}
+
+@{ results = $results } | ConvertTo-Json -Depth 5 | Set-Content -Path $OutputJsonPath -Encoding UTF8
+"""
+    return _run_powershell_script(ps_code, payload={"jobs": jobs})
+
+
+def _batch_create_outlook_drafts(draft_jobs: list[dict[str, Any]], open_drafts: bool = False) -> dict[str, Any]:
+    """透過 Classic Outlook COM 批次建立草稿（保留使用者預設 HTML 簽名檔，絕不自動寄送）。"""
+    ps_code = r"""
+$payload = Get-Content -Path $InputJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$results = @()
+
+$outlook = New-Object -ComObject Outlook.Application
+
+foreach ($job in $payload.jobs) {
+    $entry = @{
+        customer_code = $job.customer_code
+        subject       = $job.subject
+        status        = "DRAFT_SAVED"
+        message       = ""
+    }
+    try {
+        $mail = $outlook.CreateItem(0) # olMailItem
+        # 觸發載入預設 HTML 簽名檔
+        $inspector = $mail.GetInspector
+        $existingHtml = [string]$mail.HTMLBody
+
+        $bodyHtml = [string]$job.body_html
+        if ($existingHtml -match "(?i)(<body[^>]*>)") {
+            $mail.HTMLBody = $existingHtml -replace "(?i)(<body[^>]*>)", ('$1' + $bodyHtml)
+        } else {
+            $mail.HTMLBody = "<html><body>" + $bodyHtml + $existingHtml + "</body></html>"
+        }
+
+        $mail.To = [string]$job.to_email
+        if ($job.cc_email) { $mail.CC = [string]$job.cc_email }
+        $mail.Subject = [string]$job.subject
+        $mail.Attachments.Add([string]$job.pdf_path) | Out-Null
+
+        # 僅存至草稿匣，絕不自動呼叫 Send()
+        $mail.Save()
+        if ($payload.open_drafts) {
+            $mail.Display($false)
+        }
+    } catch {
+        $entry.status = "ERROR"
+        $entry.message = $_.Exception.Message
+    }
+    $results += $entry
+}
+
+@{ results = $results } | ConvertTo-Json -Depth 5 | Set-Content -Path $OutputJsonPath -Encoding UTF8
+"""
+    return _run_powershell_script(ps_code, payload={"jobs": draft_jobs, "open_drafts": open_drafts})
+
+
+def _lines_to_html(lines: list[str]) -> str:
+    """將純文字公版內文轉為與 Outlook 預設樣式協調之 HTML 段落。"""
+    import html
+
+    parts = []
+    for line in lines:
+        if line.strip() == "":
+            parts.append("<br/>")
+        else:
+            parts.append(f"{html.escape(line)}<br/>")
+    return (
+        "<div style='font-family:Calibri,Arial,sans-serif;font-size:11pt;color:#000000;'>"
+        + "".join(parts)
+        + "<br/></div>"
+    )
+
+
+def _export_batch_summary_workbook(
+    output_path: Path,
+    summary_rows: list[dict[str, Any]],
+    writeback_rows: list[dict[str, Any]],
+    blocked_df: pd.DataFrame,
+) -> None:
+    """輸出本批產出摘要、待回寫人工 PI 紀錄表清單（可直接貼回 SharePoint）、以及未發備查明細。"""
+    wb = openpyxl.Workbook()
+
+    # Sheet 1: 本批產出與草稿摘要
+    ws1 = wb.active
+    ws1.title = "本批產出與草稿摘要"
+    s_cols = [
+        "Customer Code", "客戶簡稱", "執行狀態", "可發PI筆數", "總金額", "幣別",
+        "使用範本", "產出XLS", "產出PDF", "信件主旨", "To_Email", "CC_Email", "說明",
+    ]
+    ws1.append(s_cols)
+    for c in range(1, len(s_cols) + 1):
+        cell = ws1.cell(1, c)
+        cell.fill = FILL_HEADER
+        cell.font = FONT_HEADER
+        cell.border = BORDER_CELL
+    for r_idx, row in enumerate(summary_rows, start=2):
+        for c_idx, col in enumerate(s_cols, start=1):
+            val = row.get(col, "")
+            cell = ws1.cell(r_idx, c_idx, val)
+            cell.font = FONT_BODY
+            cell.border = BORDER_CELL
+            if col == "總金額" and isinstance(val, (int, float)):
+                cell.number_format = "#,##0.00"
+            if col == "執行狀態":
+                cell.font = FONT_BOLD
+                if "完成" in str(val):
+                    cell.fill = FILL_OK
+                elif "失敗" in str(val):
+                    cell.fill = FILL_ERR
+                else:
+                    cell.fill = FILL_WARN
+    ws1.freeze_panes = "A2"
+    ws1.auto_filter.ref = f"A1:{get_column_letter(len(s_cols))}{max(len(summary_rows) + 1, 1)}"
+    for c_idx, w in enumerate([14, 16, 22, 12, 14, 8, 28, 36, 36, 26, 36, 28, 36], start=1):
+        ws1.column_dimensions[get_column_letter(c_idx)].width = w
+
+    # Sheet 2: 待回寫_人工PI紀錄表（前 4 欄完全對齊 SharePoint Backup Backlog 格式）
+    ws2 = wb.create_sheet("待回寫_人工PI紀錄表")
+    w_cols = ["for vlookup", "發送日期", "SO", "Item No.", "Customer Code", "客戶簡稱", "Model", "Con Deliv. dat", "Net value"]
+    ws2.append(w_cols)
+    for c in range(1, len(w_cols) + 1):
+        cell = ws2.cell(1, c)
+        cell.fill = FILL_HEADER
+        cell.font = FONT_HEADER
+        cell.border = BORDER_CELL
+    for r_idx, row in enumerate(writeback_rows, start=2):
+        for c_idx, col in enumerate(w_cols, start=1):
+            val = row.get(col, "")
+            cell = ws2.cell(r_idx, c_idx, val)
+            cell.font = FONT_BODY
+            cell.border = BORDER_CELL
+            if col == "Net value" and isinstance(val, (int, float)):
+                cell.number_format = "#,##0.00"
+    ws2.freeze_panes = "A2"
+    ws2.auto_filter.ref = f"A1:{get_column_letter(len(w_cols))}{max(len(writeback_rows) + 1, 1)}"
+    for c_idx, w in enumerate([16, 13, 12, 10, 14, 16, 28, 14, 14], start=1):
+        ws2.column_dimensions[get_column_letter(c_idx)].width = w
+
+    # Sheet 3: PDF客戶_不可發PI明細備查
+    ws3 = wb.create_sheet("PDF客戶_不可發PI備查")
+    if not blocked_df.empty:
+        cps._write_df_to_sheet(
+            ws3,
+            blocked_df,
+            highlight_cols=[cps.COL_ITEM_RELEASE, "本項調價處置"],
+        )
+    else:
+        ws3.append(["本批啟用之 PDF 客戶無不可發PI 明細"])
+
+    wb.save(output_path)
+
+
+def run_batch_pi_generation(
+    backlog_path: Path,
+    pi_weekly_dir: Path,
+    config_xlsx_path: Path,
+    manual_log_path: Path | None = None,
+    target_date_str: str | None = None,
+    output_override_dir: Path | None = None,
+    create_drafts: bool = True,
+    open_drafts: bool = False,
+    overwrite: bool = False,
+    email_body_lines: list[str] | None = None,
+    only_clients: list[str] | None = None,
+) -> dict[str, Any]:
+    """端對端執行：篩選逐項可發 PI → 合併同客戶製作 .xls/.pdf → 建立 Outlook 草稿 → 產出回寫清單。"""
+    target_dt = date.fromisoformat(target_date_str) if target_date_str else date.today()
+    target_yyyymmdd = target_dt.strftime("%Y%m%d")
+    target_iso = target_dt.strftime("%Y-%m-%d")
+
+    directory = load_client_directory(config_xlsx_path)
+    enabled_codes = {
+        code for code, cfg in directory.items() if cfg["enabled"] == "Y"
+    }
+    if only_clients:
+        wanted = {c.strip().lower() for c in only_clients}
+        enabled_codes = {
+            code
+            for code in enabled_codes
+            if code.lower() in wanted
+            or directory[code]["customer_short"].lower() in wanted
+            or directory[code]["folder_name"].lower() in wanted
+        }
+
+    # 1. 呼叫既有核心引擎，套用 100% 驗證過的雙軌放行與 2027 調價規則
+    analysis = cps.analyze_backlog(
+        excel_source=backlog_path,
+        manual_log_source=manual_log_path,
+    )
+    detail_df: pd.DataFrame = analysis["detail_df"]
+    if "Sold-to pt" not in detail_df.columns:
+        raise ValueError("Backlog 報表缺少「Sold-to pt」客戶代號欄位，無法對應客戶資料夾。")
+
+    detail_df["_cust_code"] = detail_df["Sold-to pt"].astype(str).str.strip()
+    can_send_df = detail_df.loc[
+        (detail_df[cps.COL_ITEM_RELEASE] == cps.RELEASE_CAN_SEND)
+        & (detail_df["_cust_code"].isin(enabled_codes))
+    ].copy()
+
+    blocked_cols = [
+        c
+        for c in [
+            "Sold-to pt", "Sold-to Name(F)", cps.DEFAULT_ORDER_COL, cps.DEFAULT_ITEM_COL,
+            cps.COL_ITEM_RELEASE, cps.COL_ITEM_BLOCK_REASON, "本項調價處置", "調價規則明細",
+            "PO No.", "Model", "Material Description", "Order Quantity", "Net value", "Curr.",
+            cps.DEFAULT_DELIV_COL, cps.DEFAULT_RESP_COL,
+        ]
+        if c in detail_df.columns
+    ]
+    blocked_df = detail_df.loc[
+        (detail_df[cps.COL_ITEM_RELEASE] == cps.RELEASE_BLOCKED)
+        & (detail_df["_cust_code"].isin(enabled_codes))
+    ][blocked_cols].copy()
+
+    # 2. 依客戶分組並準備 Excel COM 套表任務
+    excel_jobs: list[dict[str, Any]] = []
+    job_meta: dict[str, dict[str, Any]] = {}
+    summary_rows: list[dict[str, Any]] = []
+    writeback_rows: list[dict[str, Any]] = []
+
+    for code in sorted(enabled_codes):
+        cfg = directory[code]
+        grp = can_send_df.loc[can_send_df["_cust_code"] == code].copy()
+        if grp.empty:
+            summary_rows.append(
+                {
+                    "Customer Code": code,
+                    "客戶簡稱": cfg["customer_short"],
+                    "執行狀態": "略過（無可發PI項次）",
+                    "可發PI筆數": 0,
+                    "總金額": 0.0,
+                    "幣別": "",
+                    "使用範本": "",
+                    "產出XLS": "",
+                    "產出PDF": "",
+                    "信件主旨": "",
+                    "To_Email": cfg["to_email"],
+                    "CC_Email": cfg["cc_email"],
+                    "說明": "所有項次均已發送或被交期／調價攔截",
+                }
+            )
+            continue
+
+        client_dir = pi_weekly_dir / cfg["folder_name"]
+        latest_tpl = find_latest_client_template(client_dir)
+        if not latest_tpl:
+            summary_rows.append(
+                {
+                    "Customer Code": code,
+                    "客戶簡稱": cfg["customer_short"],
+                    "執行狀態": "失敗（找不到範本）",
+                    "可發PI筆數": len(grp),
+                    "總金額": float(pd.to_numeric(grp["Net value"], errors="coerce").sum()),
+                    "幣別": str(grp["Curr."].dropna().iloc[0]) if "Curr." in grp.columns and grp["Curr."].notna().any() else "",
+                    "使用範本": "",
+                    "產出XLS": "",
+                    "產出PDF": "",
+                    "信件主旨": "",
+                    "To_Email": cfg["to_email"],
+                    "CC_Email": cfg["cc_email"],
+                    "說明": f"資料夾不存在或無 .xls/.xlsx 範本：{client_dir}",
+                }
+            )
+            continue
+
+        # 依 Sales Doc. + Item 數值升冪排序
+        grp["_item_num"] = pd.to_numeric(grp[cps.DEFAULT_ITEM_COL], errors="coerce").fillna(10**9)
+        grp = grp.sort_values(
+            [cps.DEFAULT_ORDER_COL, "_item_num", cps.DEFAULT_ITEM_COL],
+            ascending=[True, True, True],
+        )
+
+        target_dir = (output_override_dir / cfg["folder_name"]) if output_override_dir else client_dir
+        base_stem = build_target_stem(latest_tpl.stem, target_yyyymmdd)
+        target_xls, target_pdf, final_stem = resolve_non_conflicting_paths(
+            target_dir, base_stem, latest_tpl.suffix, overwrite=overwrite
+        )
+
+        items_payload: list[dict[str, Any]] = []
+        total_val = 0.0
+        curr = ""
+        for _, r in grp.iterrows():
+            deliv_ts = pd.to_datetime(r.get(cps.DEFAULT_DELIV_COL), errors="coerce")
+            deliv_iso = deliv_ts.strftime("%Y-%m-%d") if pd.notna(deliv_ts) else ""
+            po_val = "" if pd.isna(r.get("PO No.")) else str(r.get("PO No.")).strip()
+            so_val = str(r.get(cps.DEFAULT_ORDER_COL, "")).strip()
+            it_val = str(r.get(cps.DEFAULT_ITEM_COL, "")).strip()
+            desc_col = "Material Description" if "Material Description" in grp.columns else "Model"
+            desc_val = "" if pd.isna(r.get(desc_col)) else str(r.get(desc_col)).strip()
+            qty_val = float(pd.to_numeric(r.get("Order Quantity"), errors="coerce") or 0.0)
+            price_val = float(pd.to_numeric(r.get("Net price"), errors="coerce") or 0.0)
+            net_val = float(pd.to_numeric(r.get("Net value"), errors="coerce") or 0.0)
+            curr_val = "" if pd.isna(r.get("Curr.")) else str(r.get("Curr.")).strip()
+            if not curr and curr_val:
+                curr = curr_val
+            total_val += net_val
+
+            items_payload.append(
+                {
+                    "deliv_date": deliv_iso,
+                    "po_no": po_val,
+                    "sales_doc": so_val,
+                    "item_no": it_val,
+                    "material_desc": desc_val,
+                    "qty": qty_val,
+                    "net_price": price_val,
+                    "net_value": net_val,
+                    "curr": curr_val,
+                }
+            )
+            writeback_rows.append(
+                {
+                    "for vlookup": f"{so_val}{it_val}",
+                    "發送日期": target_iso,
+                    "SO": so_val,
+                    "Item No.": it_val,
+                    "Customer Code": code,
+                    "客戶簡稱": cfg["customer_short"],
+                    "Model": "" if pd.isna(r.get("Model")) else str(r.get("Model")).strip(),
+                    "Con Deliv. dat": deliv_iso,
+                    "Net value": net_val,
+                }
+            )
+
+        excel_jobs.append(
+            {
+                "customer_code": code,
+                "template_path": str(latest_tpl),
+                "target_xls": str(target_xls),
+                "target_pdf": str(target_pdf),
+                "items": items_payload,
+            }
+        )
+        job_meta[code] = {
+            "cfg": cfg,
+            "count": len(items_payload),
+            "total_val": round(total_val, 2),
+            "curr": curr,
+            "template_name": latest_tpl.name,
+            "target_xls": str(target_xls),
+            "target_pdf": str(target_pdf),
+            "subject": base_stem,
+        }
+
+    # 3. 執行 Excel COM 批次產檔
+    excel_res_map: dict[str, dict[str, Any]] = {}
+    if excel_jobs:
+        com_out = _batch_generate_pi_files_via_excel_com(excel_jobs)
+        for item in com_out.get("results", []):
+            excel_res_map[item["customer_code"]] = item
+
+    # 4. 針對產檔成功且具備收件人的客戶建立 Classic Outlook 草稿
+    draft_jobs: list[dict[str, Any]] = []
+    body_html = _lines_to_html(email_body_lines or DEFAULT_EMAIL_BODY_LINES)
+    if create_drafts:
+        for code, meta in job_meta.items():
+            ex_res = excel_res_map.get(code, {})
+            if ex_res.get("status") != "OK":
+                continue
+            if not meta["cfg"]["to_email"]:
+                continue
+            draft_jobs.append(
+                {
+                    "customer_code": code,
+                    "to_email": meta["cfg"]["to_email"],
+                    "cc_email": meta["cfg"]["cc_email"],
+                    "subject": meta["subject"],
+                    "body_html": body_html,
+                    "pdf_path": meta["target_pdf"],
+                }
+            )
+
+    draft_res_map: dict[str, dict[str, Any]] = {}
+    if draft_jobs:
+        d_out = _batch_create_outlook_drafts(draft_jobs, open_drafts=open_drafts)
+        for item in d_out.get("results", []):
+            draft_res_map[item["customer_code"]] = item
+
+    # 5. 彙整結果摘要
+    for code, meta in job_meta.items():
+        ex_res = excel_res_map.get(code, {})
+        dr_res = draft_res_map.get(code, {})
+        if ex_res.get("status") != "OK":
+            status_txt = "失敗（Excel 套表錯誤）"
+            note_txt = ex_res.get("message", "未知錯誤")
+        elif not create_drafts:
+            status_txt = "完成（僅產檔，未建草稿）"
+            note_txt = "依設定停用 Outlook 草稿建立"
+        elif not meta["cfg"]["to_email"]:
+            status_txt = "部分完成（已產檔，缺 To_Email）"
+            note_txt = "請至設定表補填 To_Email"
+        elif dr_res.get("status") == "DRAFT_SAVED":
+            status_txt = "完成（已產檔 + Outlook草稿）"
+            note_txt = "已存至 Outlook 草稿匣，請確認後寄出"
+        else:
+            status_txt = "部分完成（已產檔，草稿失敗）"
+            note_txt = dr_res.get("message", "Outlook 草稿建立失敗")
+
+        summary_rows.append(
+            {
+                "Customer Code": code,
+                "客戶簡稱": meta["cfg"]["customer_short"],
+                "執行狀態": status_txt,
+                "可發PI筆數": meta["count"],
+                "總金額": meta["total_val"],
+                "幣別": meta["curr"],
+                "使用範本": meta["template_name"],
+                "產出XLS": meta["target_xls"],
+                "產出PDF": meta["target_pdf"],
+                "信件主旨": meta["subject"],
+                "To_Email": meta["cfg"]["to_email"],
+                "CC_Email": meta["cfg"]["cc_email"],
+                "說明": note_txt,
+            }
+        )
+
+    # 只保留產檔成功的待回寫明細
+    ok_codes = {c for c, r in excel_res_map.items() if r.get("status") == "OK"}
+    writeback_ok = [w for w in writeback_rows if w["Customer Code"] in ok_codes]
+
+    report_dir = output_override_dir if output_override_dir else backlog_path.parent
+    report_dir.mkdir(parents=True, exist_ok=True)
+    summary_xlsx = report_dir / f"PI產出與回寫清單_{target_yyyymmdd}.xlsx"
+    if summary_xlsx.exists() and not overwrite:
+        ts_tag = datetime.now().strftime("%H%M%S")
+        summary_xlsx = report_dir / f"PI產出與回寫清單_{target_yyyymmdd}_{ts_tag}.xlsx"
+
+    _export_batch_summary_workbook(summary_xlsx, summary_rows, writeback_ok, blocked_df)
+
+    return {
+        "target_date": target_iso,
+        "summary_xlsx": str(summary_xlsx),
+        "processed_clients": len(excel_jobs),
+        "excel_ok_clients": len(ok_codes),
+        "drafts_saved": sum(1 for r in draft_res_map.values() if r.get("status") == "DRAFT_SAVED"),
+        "writeback_items": len(writeback_ok),
+        "blocked_items": len(blocked_df),
+        "summary_rows": summary_rows,
+    }
+
+
+def _load_local_json(path: Path) -> dict[str, Any]:
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="依據 Backlog 與人工 PI 紀錄表，自動抓取 PI weekly 最新範本產出 PDF 並建立 Classic Outlook 草稿"
+    )
+    parser.add_argument("backlog_file", nargs="?", help="SAP Backlog Excel 路徑（省略時自動抓取目前資料夾最新 Backlog 檔）")
+    parser.add_argument("--manual-log", help="人工 PI 已發送紀錄表 Excel 路徑（省略時讀取 pi_local_config.json）")
+    parser.add_argument("--no-manual-log", action="store_true", help="明確停用人工 PI 紀錄表核銷（測試用）")
+    parser.add_argument("--pi-weekly-dir", help="PI weekly 範本根目錄路徑（省略時讀取 pi_local_config.json）")
+    parser.add_argument("--config-xlsx", help=f"客戶與 Email 設定表路徑（預設：{DEFAULT_CONFIG_XLSX}）")
+    parser.add_argument("--config-json", default=DEFAULT_CONFIG_JSON, help=f"本機設定 JSON 路徑（預設：{DEFAULT_CONFIG_JSON}）")
+    parser.add_argument("--date", help="產出日期（YYYY-MM-DD，預設今天）")
+    parser.add_argument("--output-dir", help="將產出的 .xls/.pdf 改存至此測試／暫存目錄（省略時直接存入各客戶 PI weekly 資料夾）")
+    parser.add_argument("--clients", nargs="+", help="僅處理指定客戶（可輸入 Customer Code、客戶簡稱或資料夾名）")
+    parser.add_argument("--no-draft", action="store_true", help="僅製作 .xls 與 .pdf，不建立 Outlook 草稿")
+    parser.add_argument("--open-drafts", action="store_true", help="建立草稿後同時開啟 Outlook 郵件視窗")
+    parser.add_argument("--overwrite", action="store_true", help="若當日同名檔案已存在，直接覆蓋（預設加上 _v2 防覆蓋）")
+    parser.add_argument("--init-config", action="store_true", help="自動掃描 PI weekly、Master 表與 Outlook 歷史信件初始化設定表")
+    parser.add_argument("--op", help="搭配 --init-config 篩選指定 OP 負責的 PDF 客戶")
+    args = parser.parse_args()
+
+    cwd = Path.cwd()
+    cfg_json_path = Path(args.config_json)
+    if not cfg_json_path.is_absolute():
+        cfg_json_path = cwd / cfg_json_path
+    local_cfg = _load_local_json(cfg_json_path)
+
+    config_xlsx_path = Path(args.config_xlsx or local_cfg.get("config_xlsx_path") or (cwd / DEFAULT_CONFIG_XLSX))
+    pi_weekly_str = args.pi_weekly_dir or local_cfg.get("pi_weekly_dir")
+    manual_log_str = None if args.no_manual_log else (args.manual_log or local_cfg.get("manual_log_path") or None)
+
+    if args.init_config:
+        if not pi_weekly_str:
+            raise ValueError("執行 --init-config 時必須提供 --pi-weekly-dir 路徑。")
+        backlog_p = Path(args.backlog_file) if args.backlog_file else None
+        if backlog_p is None:
+            try:
+                backlog_p = cps.find_default_input(cwd)
+            except FileNotFoundError:
+                backlog_p = None
+        res = init_local_config(
+            pi_weekly_dir=Path(pi_weekly_str),
+            manual_log_path=Path(manual_log_str) if manual_log_str else None,
+            backlog_path=backlog_p,
+            config_xlsx_path=config_xlsx_path,
+            config_json_path=cfg_json_path,
+            op_filter=args.op,
+            scan_outlook=True,
+        )
+        print(f"設定表初始化完成：{res['config_xlsx']}")
+        print(f"本機設定檔已寫入：{res['config_json']}")
+        print(f"共偵測 {res['total_clients']} 家 PDF 客戶，已自動啟用 {res['enabled_clients']} 家（可直接開啟 Excel 調整 Email 或啟用狀態）。")
+        return
+
+    if not pi_weekly_str:
+        raise ValueError("找不到 PI weekly 路徑，請先執行 --init-config 或傳入 --pi-weekly-dir。")
+
+    backlog_path = Path(args.backlog_file) if args.backlog_file else cps.find_default_input(cwd)
+    manual_log_path = Path(manual_log_str) if manual_log_str else None
+
+    res = run_batch_pi_generation(
+        backlog_path=backlog_path,
+        pi_weekly_dir=Path(pi_weekly_str),
+        config_xlsx_path=config_xlsx_path,
+        manual_log_path=manual_log_path,
+        target_date_str=args.date,
+        output_override_dir=Path(args.output_dir) if args.output_dir else None,
+        create_drafts=not args.no_draft,
+        open_drafts=args.open_drafts,
+        overwrite=args.overwrite,
+        email_body_lines=local_cfg.get("email_body_lines") or DEFAULT_EMAIL_BODY_LINES,
+        only_clients=args.clients,
+    )
+
+    print(f"=== PI 自動產檔與草稿建立完成（日期：{res['target_date']}） ===")
+    print(f"待發客戶數：{res['processed_clients']} 家 ｜ 成功產出 Excel+PDF：{res['excel_ok_clients']} 家 ｜ Outlook 草稿建立：{res['drafts_saved']} 封")
+    print(f"本批待回寫核銷筆數：{res['writeback_items']} 筆 ｜ PDF 客戶仍被攔截不可發筆數：{res['blocked_items']} 筆")
+    print(f"檢核與回寫報表：{res['summary_xlsx']}")
+    for row in res["summary_rows"]:
+        if row["可發PI筆數"] > 0 or "失敗" in row["執行狀態"]:
+            print(f"  - [{row['Customer Code']} {row['客戶簡稱']}] {row['執行狀態']} | {row['可發PI筆數']} 筆 | {row['總金額']:,.2f} {row['幣別']} | {row['信件主旨']}")
+
+
+if __name__ == "__main__":
+    main()

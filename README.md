@@ -46,7 +46,20 @@
 3. 左框拖入最新 SAP Backlog `.xlsx`，右框拖入 OneDrive 同步資料夾中的人工 PI 紀錄表 `.xlsx`（自動鎖定含 `SO` 與 `Item No.` 的工作表）。
 4. 檢視「逐項可發PI (By Line Item)」或「整單待發PI (直客整單)」，可一鍵複製清單或匯出 6 工作表 Excel 報表。
 
-## 五、 本機命令列與開發執行（使用 `uv`）
+## 五、 本機一鍵自動製作 PI（Excel + PDF）與建立 Classic Outlook 草稿
+
+搭配 Windows 本機桌面版 Excel 與 Classic Outlook，可將「逐項可發 PI（By Line Item）」結果直接自動化串接至範本套表、PDF 匯出與 Outlook 草稿建立（預設僅存至草稿匣，絕不自動寄出）。
+
+1. **首次初始化本機設定表**（自動掃描 `PI weekly` 資料夾、紀錄表 `Master` 頁與 Outlook 歷史寄信紀錄，產出本機 `PI自動產檔設定表.xlsx` 與 `pi_local_config.json`，兩者均已由 `.gitignore` 排除不會上傳 Git）：
+   ```powershell
+   uv run python pi_auto_generator.py --init-config --pi-weekly-dir "<PI weekly 路徑>" --manual-log "<人工PI紀錄表.xlsx>"
+   ```
+2. **日常一鍵產檔與建立草稿**：
+   * 直接雙擊 [一鍵製作PI與建立Outlook草稿.bat](一鍵製作PI與建立Outlook草稿.bat)，拖入最新 SAP Backlog `.xlsx`（或直接按 Enter 自動抓取最新檔）。
+   * 程式會自動抓取各客戶資料夾內日期最新（`YYYYMMDD`）的 `.xls` 範本，動態替換明細區（完整保留表頭、Logo、簽名圖檔與條款頁），輸出當日 `.xls` 與 `.pdf`，並於 Classic Outlook 草稿匣建立含預設簽名檔與 PDF 附件的草稿。
+   * 同步產出 `PI產出與回寫清單_YYYYMMDD.xlsx`，其中 `待回寫_人工PI紀錄表` 工作表可直接複製貼回人工 PI 紀錄表防重複發送。
+
+## 六、 本機命令列與開發執行（使用 `uv`）
 
 ```powershell
 # 安裝依賴
@@ -57,4 +70,7 @@ uv run streamlit run app.py
 
 # 命令列雙檔比對
 uv run python check_pi_status.py "Backlog.xlsx" --manual-log "manual_pi_backup.xlsx"
+
+# 命令列自動產製 PI 與建立 Outlook 草稿（可加 --no-draft 僅產檔、--output-dir 指定暫存輸出目錄）
+uv run python pi_auto_generator.py "Backlog.xlsx"
 ```
