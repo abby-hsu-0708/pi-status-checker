@@ -1106,11 +1106,145 @@ def _load_local_json(path: Path) -> dict[str, Any]:
     return {}
 
 
+def _pick_excel_file_dialog(title: str, initial_dir: Path) -> Path | None:
+    """呼叫 Windows 原生檔案選擇視窗選取 .xlsx 檔案（不依賴 tkinter）。"""
+    ps_code = r"""
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = $TITLE
+$dlg.InitialDirectory = $INIT_DIR
+$dlg.Filter = "Excel Files (*.xlsx)|*.xlsx|All Files (*.*)|*.*"
+$dlg.Multiselect = $false
+$res = $dlg.ShowDialog()
+$picked = if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileName } else { "" }
+@{ path = $picked } | ConvertTo-Json | Set-Content -Path $OutputJsonPath -Encoding UTF8
+""".replace("$TITLE", json.dumps(title, ensure_ascii=False)).replace(
+        "$INIT_DIR", json.dumps(str(initial_dir), ensure_ascii=False)
+    )
+    out = _run_powershell_script(ps_code)
+    p = str(out.get("path", "")).strip()
+    return Path(p) if p else None
+
+
+def _run_interactive_mode(
+    cwd: Path,
+    pi_weekly_dir: Path,
+    config_xlsx_path: Path,
+    default_manual_log: Path | None,
+    local_cfg: dict[str, Any],
+) -> None:
+    """提供雙擊 .bat 啟動時使用的純 UTF-8 繁體中文互動流程。"""
+    import sys
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    print("=" * 64)
+    print("  自動製作人工 PI (.xls + .pdf) 並建立 Classic Outlook 草稿")
+    print("=" * 64)
+    print(f"  PI 範本資料夾：{pi_weekly_dir}")
+    print(f"  客戶設定表　　：{config_xlsx_path.name}")
+    print(f"  人工 PI 紀錄表：{default_manual_log.name if default_manual_log else '未設定'}")
+    print("  安全機制　　　：僅建立 Outlook 草稿（Drafts），絕不自動寄出")
+    print("-" * 64)
+
+    # 1. 選取 Backlog 檔案
+    try:
+        auto_backlog = cps.find_default_input(cwd)
+    except FileNotFoundError:
+        auto_backlog = None
+
+    print("\n[步驟 1/3] 請選擇要處理的 SAP Backlog Excel (.xlsx)：")
+    print("  - 直接按 Enter：開啟 Windows 選檔視窗（建議）")
+    if auto_backlog:
+        print(f"  - 輸入 1 並按 Enter：直接使用本資料夾最新檔（{auto_backlog.name}）")
+    print("  - 或直接貼上／拖曳 .xlsx 檔案路徑後按 Enter")
+    choice = input("請選擇：").strip().strip('"')
+
+    if choice == "":
+        print("正在開啟 Windows 檔案選擇視窗...")
+        picked = _pick_excel_file_dialog("請選擇最新 SAP Backlog Excel (.xlsx)", cwd)
+        if picked is None:
+            if auto_backlog:
+                print(f"已取消選檔，改用本資料夾最新檔：{auto_backlog.name}")
+                backlog_path = auto_backlog
+            else:
+                print("已取消執行。")
+                return
+        else:
+            backlog_path = picked
+    elif choice == "1" and auto_backlog:
+        backlog_path = auto_backlog
+    else:
+        backlog_path = Path(choice)
+
+    if not backlog_path.exists():
+        raise FileNotFoundError(f"找不到指定的 Backlog 檔案：{backlog_path}")
+    print(f"  -> 已選取 Backlog：{backlog_path}")
+
+    # 2. 確認人工 PI 紀錄表
+    manual_log_path = default_manual_log
+    print("\n[步驟 2/3] 人工 PI 已發送紀錄表確認：")
+    print(f"  - 直接按 Enter：沿用預設（{manual_log_path.name if manual_log_path else '不使用'}）")
+    print("  - 輸入 C 並按 Enter：重新開啟視窗選擇其他紀錄表")
+    log_choice = input("請選擇：").strip().upper()
+    if log_choice == "C":
+        picked_log = _pick_excel_file_dialog("請選擇人工 PI 已發送紀錄表 (.xlsx)", cwd)
+        if picked_log:
+            manual_log_path = picked_log
+    print(f"  -> 使用紀錄表：{manual_log_path if manual_log_path else '不使用'}")
+
+    # 3. 確認執行模式
+    print("\n[步驟 3/3] 確認執行模式：")
+    print("  - 直接按 Enter（或輸入 Y）：正式產出 .xls + .pdf 至 PI weekly 並建立 Outlook 草稿")
+    print("  - 輸入 T：試跑模式（產檔至本資料夾暫存區，不建 Outlook 草稿）")
+    print("  - 輸入 N：取消退出")
+    mode = input("請選擇 [Y/T/N]：").strip().upper()
+    if mode == "N":
+        print("已取消執行。")
+        return
+
+    is_test = mode == "T"
+    today_tag = date.today().strftime("%Y%m%d")
+    out_dir = (cwd / f"PI產出試跑_{today_tag}") if is_test else None
+
+    print("\n正在計算可發 PI 清單、套表產生 PDF 並建立 Outlook 草稿，請稍候...\n")
+    res = run_batch_pi_generation(
+        backlog_path=backlog_path,
+        pi_weekly_dir=pi_weekly_dir,
+        config_xlsx_path=config_xlsx_path,
+        manual_log_path=manual_log_path,
+        output_override_dir=out_dir,
+        create_drafts=not is_test,
+        email_body_lines=local_cfg.get("email_body_lines") or DEFAULT_EMAIL_BODY_LINES,
+    )
+
+    print("=" * 64)
+    print(f"  執行完成（日期：{res['target_date']}）")
+    print(f"  待發客戶數：{res['processed_clients']} 家 ｜ 成功產出 XLS+PDF：{res['excel_ok_clients']} 家 ｜ Outlook 草稿：{res['drafts_saved']} 封")
+    print(f"  待回寫核銷筆數：{res['writeback_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
+    print(f"  檢核與回寫報表：{res['summary_xlsx']}")
+    print("-" * 64)
+    for row in res["summary_rows"]:
+        if row["可發PI筆數"] > 0 or "失敗" in row["執行狀態"]:
+            print(
+                f"  - [{row['Customer Code']} {row['客戶簡稱']}] {row['執行狀態']} | "
+                f"{row['可發PI筆數']} 筆 | {row['總金額']:,.2f} {row['幣別']} | {row['信件主旨']}"
+            )
+    if res["processed_clients"] == 0:
+        print("  本批啟用的 PDF 客戶皆無新的「逐項可發PI」項次（均已發送或尚缺交期／需改價）。")
+    elif not is_test:
+        print("\n請開啟 Classic Outlook「草稿匣 (Drafts)」核對信件與 PDF 附件後再寄出，")
+        print("寄出後可將檢核報表內「待回寫_人工PI紀錄表」貼回 SharePoint 紀錄表。")
+    print("=" * 64)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="依據 Backlog 與人工 PI 紀錄表，自動抓取 PI weekly 最新範本產出 PDF 並建立 Classic Outlook 草稿"
     )
     parser.add_argument("backlog_file", nargs="?", help="SAP Backlog Excel 路徑（省略時自動抓取目前資料夾最新 Backlog 檔）")
+    parser.add_argument("--interactive", action="store_true", help="啟動互動選檔模式（供雙擊 .bat 呼叫）")
     parser.add_argument("--manual-log", help="人工 PI 已發送紀錄表 Excel 路徑（省略時讀取 pi_local_config.json）")
     parser.add_argument("--no-manual-log", action="store_true", help="明確停用人工 PI 紀錄表核銷（測試用）")
     parser.add_argument("--pi-weekly-dir", help="PI weekly 範本根目錄路徑（省略時讀取 pi_local_config.json）")
@@ -1161,6 +1295,16 @@ def main() -> None:
 
     if not pi_weekly_str:
         raise ValueError("找不到 PI weekly 路徑，請先執行 --init-config 或傳入 --pi-weekly-dir。")
+
+    if args.interactive:
+        _run_interactive_mode(
+            cwd=cwd,
+            pi_weekly_dir=Path(pi_weekly_str),
+            config_xlsx_path=config_xlsx_path,
+            default_manual_log=Path(manual_log_str) if manual_log_str else None,
+            local_cfg=local_cfg,
+        )
+        return
 
     backlog_path = Path(args.backlog_file) if args.backlog_file else cps.find_default_input(cwd)
     manual_log_path = Path(manual_log_str) if manual_log_str else None
