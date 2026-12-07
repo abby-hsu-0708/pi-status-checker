@@ -735,18 +735,11 @@ def _lines_to_html(lines: list[str]) -> str:
 def compute_default_response_window(target_dt: date) -> tuple[date, date, str]:
     """計算當日執行發 PI 應抓取之 Response Date 區間（一律不含當日）。
 
-    - 週一（weekday == 0）：抓取上週五至週日（target_dt - 3 天 ～ target_dt - 1 天，含六日假日回單）。
-    - 週二至週五（weekday 1..4）：僅抓前一日（target_dt - 1 天）。
-    - 週六（weekday == 5）：抓昨日週五（target_dt - 1 天）。
-    - 週日（weekday == 6）：抓週五至週六（target_dt - 2 天 ～ target_dt - 1 天）。
+    - 週一（weekday == 0）：抓取上週五至週日（target_dt - 3 天 ～ target_dt - 1 天，含假日回單）。
+    - 週二至週五：僅抓前一日（target_dt - 1 天）。
     """
-    wd = target_dt.weekday()
-    if wd == 0:
+    if target_dt.weekday() == 0:
         return target_dt - timedelta(days=3), target_dt - timedelta(days=1), "週一規則：抓上週五至週日（含假日回單，不含今日）"
-    if wd == 6:
-        return target_dt - timedelta(days=2), target_dt - timedelta(days=1), "週日執行：抓週五至週六（不含今日）"
-    if wd == 5:
-        return target_dt - timedelta(days=1), target_dt - timedelta(days=1), "週六執行：抓昨日週五（不含今日）"
     return target_dt - timedelta(days=1), target_dt - timedelta(days=1), "平日規則：僅抓前一日回單（不含今日）"
 
 
