@@ -55,9 +55,13 @@
    uv run python pi_auto_generator.py --init-config --pi-weekly-dir "<PI weekly 路徑>" --manual-log "<人工PI紀錄表.xlsx>"
    ```
 2. **日常一鍵產檔與建立草稿**：
-   * 直接雙擊 [一鍵製作PI與建立Outlook草稿.bat](一鍵製作PI與建立Outlook草稿.bat)，拖入最新 SAP Backlog `.xlsx`（或直接按 Enter 自動抓取最新檔）。
+   * 直接雙擊 [一鍵製作PI與建立Outlook草稿.bat](一鍵製作PI與建立Outlook草稿.bat)，依 4 步驟互動引導選擇 Backlog 檔、確認紀錄表與 `Response Date` 區間。
+   * **預設前工作日 `Response Date` 篩選規則（一律不含當日）**：
+     - **週一**：自動抓取上週五至週日（含六、日假日回單，例如 12/7 週一抓 12/4～12/6，不含 12/7）。
+     - **週二至週五**：僅抓前一日回單（例如 12/4 週五僅抓 12/3，不含 12/4）。
+     - 遇國定連假可在步驟 3 輸入 `C` 自訂起訖日（命令列可用 `--resp-from` / `--resp-to`），或輸入 `ALL`（`--all-resp-dates`）不限日期。
    * 程式會自動抓取各客戶資料夾內日期最新（`YYYYMMDD`）的 `.xls` 範本，動態替換明細區（完整保留表頭、Logo、簽名圖檔與條款頁），輸出當日 `.xls` 與 `.pdf`，並於 Classic Outlook 草稿匣建立含預設簽名檔與 PDF 附件的草稿。
-   * 同步產出 `PI產出與回寫清單_YYYYMMDD.xlsx`，其中 `待回寫_人工PI紀錄表` 工作表可直接複製貼回人工 PI 紀錄表防重複發送。
+   * 同步產出 `PI產出與回寫清單_YYYYMMDD.xlsx`（4 工作表：`本批產出與草稿摘要`、`待回寫_人工PI紀錄表`、`非今日回覆日_未納入本批`、`PDF客戶_不可發PI備查`），方便核對排除項目並直接回貼紀錄表防重複發送。
 
 ## 六、 本機命令列與開發執行（使用 `uv`）
 

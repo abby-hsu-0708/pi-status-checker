@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -732,13 +732,32 @@ def _lines_to_html(lines: list[str]) -> str:
     )
 
 
+def compute_default_response_window(target_dt: date) -> tuple[date, date, str]:
+    """計算當日執行發 PI 應抓取之 Response Date 區間（一律不含當日）。
+
+    - 週一（weekday == 0）：抓取上週五至週日（target_dt - 3 天 ～ target_dt - 1 天，含六日假日回單）。
+    - 週二至週五（weekday 1..4）：僅抓前一日（target_dt - 1 天）。
+    - 週六（weekday == 5）：抓昨日週五（target_dt - 1 天）。
+    - 週日（weekday == 6）：抓週五至週六（target_dt - 2 天 ～ target_dt - 1 天）。
+    """
+    wd = target_dt.weekday()
+    if wd == 0:
+        return target_dt - timedelta(days=3), target_dt - timedelta(days=1), "週一規則：抓上週五至週日（含假日回單，不含今日）"
+    if wd == 6:
+        return target_dt - timedelta(days=2), target_dt - timedelta(days=1), "週日執行：抓週五至週六（不含今日）"
+    if wd == 5:
+        return target_dt - timedelta(days=1), target_dt - timedelta(days=1), "週六執行：抓昨日週五（不含今日）"
+    return target_dt - timedelta(days=1), target_dt - timedelta(days=1), "平日規則：僅抓前一日回單（不含今日）"
+
+
 def _export_batch_summary_workbook(
     output_path: Path,
     summary_rows: list[dict[str, Any]],
     writeback_rows: list[dict[str, Any]],
     blocked_df: pd.DataFrame,
+    out_of_window_df: pd.DataFrame | None = None,
 ) -> None:
-    """輸出本批產出摘要、待回寫人工 PI 紀錄表清單（可直接貼回 SharePoint）、以及未發備查明細。"""
+    """輸出本批產出摘要、待回寫人工 PI 紀錄表清單、未發備查與非今日回覆日清單。"""
     wb = openpyxl.Workbook()
 
     # Sheet 1: 本批產出與草稿摘要
@@ -772,7 +791,7 @@ def _export_batch_summary_workbook(
                     cell.fill = FILL_WARN
     ws1.freeze_panes = "A2"
     ws1.auto_filter.ref = f"A1:{get_column_letter(len(s_cols))}{max(len(summary_rows) + 1, 1)}"
-    for c_idx, w in enumerate([14, 16, 22, 12, 14, 8, 28, 36, 36, 26, 36, 28, 36], start=1):
+    for c_idx, w in enumerate([14, 16, 22, 12, 14, 8, 28, 36, 36, 26, 36, 28, 42], start=1):
         ws1.column_dimensions[get_column_letter(c_idx)].width = w
 
     # Sheet 2: 待回寫_人工PI紀錄表（前 4 欄完全對齊 SharePoint Backup Backlog 格式）
@@ -797,16 +816,27 @@ def _export_batch_summary_workbook(
     for c_idx, w in enumerate([16, 13, 12, 10, 14, 16, 28, 14, 14], start=1):
         ws2.column_dimensions[get_column_letter(c_idx)].width = w
 
-    # Sheet 3: PDF客戶_不可發PI明細備查
-    ws3 = wb.create_sheet("PDF客戶_不可發PI備查")
-    if not blocked_df.empty:
+    # Sheet 3: 非今日回覆日_未納入本批（可發PI 但 Response Date 不在本批區間，方便檢核是否漏登或留待明日）
+    ws3 = wb.create_sheet("非今日回覆日_未納入本批")
+    if out_of_window_df is not None and not out_of_window_df.empty:
         cps._write_df_to_sheet(
             ws3,
+            out_of_window_df,
+            highlight_cols=[cps.COL_ITEM_RELEASE],
+        )
+    else:
+        ws3.append(["無因 Response Date 區間而排除之可發PI 明細"])
+
+    # Sheet 4: PDF客戶_不可發PI明細備查
+    ws4 = wb.create_sheet("PDF客戶_不可發PI備查")
+    if not blocked_df.empty:
+        cps._write_df_to_sheet(
+            ws4,
             blocked_df,
             highlight_cols=[cps.COL_ITEM_RELEASE, "本項調價處置"],
         )
     else:
-        ws3.append(["本批啟用之 PDF 客戶無不可發PI 明細"])
+        ws4.append(["本批啟用之 PDF 客戶無不可發PI 明細"])
 
     wb.save(output_path)
 
@@ -823,11 +853,29 @@ def run_batch_pi_generation(
     overwrite: bool = False,
     email_body_lines: list[str] | None = None,
     only_clients: list[str] | None = None,
+    resp_from_str: str | None = None,
+    resp_to_str: str | None = None,
+    filter_response_date: bool = True,
 ) -> dict[str, Any]:
-    """端對端執行：篩選逐項可發 PI → 合併同客戶製作 .xls/.pdf → 建立 Outlook 草稿 → 產出回寫清單。"""
+    """端對端執行：篩選逐項可發 PI（含前工作日 Response Date 視窗）→ 套表產製 PDF → 建立 Outlook 草稿 → 產出回寫清單。"""
     target_dt = date.fromisoformat(target_date_str) if target_date_str else date.today()
     target_yyyymmdd = target_dt.strftime("%Y%m%d")
     target_iso = target_dt.strftime("%Y-%m-%d")
+
+    # 決定 Response Date 篩選區間
+    if filter_response_date:
+        def_start, def_end, def_desc = compute_default_response_window(target_dt)
+        win_start = date.fromisoformat(resp_from_str) if resp_from_str else def_start
+        win_end = date.fromisoformat(resp_to_str) if resp_to_str else def_end
+        if win_start > win_end:
+            raise ValueError(f"Response Date 起始日（{win_start}）不可晚於結束日（{win_end}）。")
+        win_label = f"{win_start.isoformat()} ～ {win_end.isoformat()}"
+        win_desc = f"自訂區間（{win_label}）" if (resp_from_str or resp_to_str) else f"{win_label}（{def_desc}）"
+    else:
+        win_start = None
+        win_end = None
+        win_label = "不限日期（全部未發可發PI）"
+        win_desc = win_label
 
     directory = load_client_directory(config_xlsx_path)
     enabled_codes = {
@@ -853,10 +901,43 @@ def run_batch_pi_generation(
         raise ValueError("Backlog 報表缺少「Sold-to pt」客戶代號欄位，無法對應客戶資料夾。")
 
     detail_df["_cust_code"] = detail_df["Sold-to pt"].astype(str).str.strip()
-    can_send_df = detail_df.loc[
+    all_can_send_df = detail_df.loc[
         (detail_df[cps.COL_ITEM_RELEASE] == cps.RELEASE_CAN_SEND)
         & (detail_df["_cust_code"].isin(enabled_codes))
     ].copy()
+
+    # 1b. 套用 Response Date 視窗篩選（預設週一抓上週五～週日，週二～週五僅抓前一日，一律不含當日）
+    audit_cols = [
+        c
+        for c in [
+            "Sold-to pt", "Sold-to Name(F)", cps.DEFAULT_ORDER_COL, cps.DEFAULT_ITEM_COL,
+            cps.COL_ITEM_RELEASE, cps.DEFAULT_RESP_COL, cps.DEFAULT_DELIV_COL,
+            "PO No.", "Model", "Material Description", "Order Quantity", "Net value", "Curr.",
+            "本項調價處置", "本項人工PI核銷",
+        ]
+        if c in detail_df.columns
+    ]
+    if filter_response_date and win_start is not None and win_end is not None:
+        resp_dates = pd.to_datetime(all_can_send_df[cps.DEFAULT_RESP_COL], errors="coerce").dt.date
+        in_win_mask = resp_dates.notna() & (resp_dates >= win_start) & (resp_dates <= win_end)
+        can_send_df = all_can_send_df.loc[in_win_mask].copy()
+        out_of_window_df = all_can_send_df.loc[~in_win_mask, audit_cols].copy()
+        if not out_of_window_df.empty:
+            out_rd = pd.to_datetime(out_of_window_df[cps.DEFAULT_RESP_COL], errors="coerce").dt.date
+
+            def _classify_out_reason(d_val) -> str:
+                if pd.isna(d_val):
+                    return "Response Date 空白"
+                if d_val >= target_dt:
+                    return f"當日(含以後)回覆（留待下個工作日發送）"
+                if d_val > win_end:
+                    return f"晚於篩選區間（> {win_end.isoformat()}）"
+                return f"早於本批區間（< {win_start.isoformat()}，請確認是否已發或漏登紀錄表）"
+
+            out_of_window_df.insert(0, "未納入本批原因", out_rd.apply(_classify_out_reason))
+    else:
+        can_send_df = all_can_send_df.copy()
+        out_of_window_df = pd.DataFrame(columns=["未納入本批原因"] + audit_cols)
 
     blocked_cols = [
         c
@@ -1090,15 +1171,20 @@ def run_batch_pi_generation(
         ts_tag = datetime.now().strftime("%H%M%S")
         summary_xlsx = report_dir / f"PI產出與回寫清單_{target_yyyymmdd}_{ts_tag}.xlsx"
 
-    _export_batch_summary_workbook(summary_xlsx, summary_rows, writeback_ok, blocked_df)
+    _export_batch_summary_workbook(
+        summary_xlsx, summary_rows, writeback_ok, blocked_df, out_of_window_df=out_of_window_df
+    )
 
     return {
         "target_date": target_iso,
+        "resp_window_desc": win_desc,
+        "resp_window_label": win_label,
         "summary_xlsx": str(summary_xlsx),
         "processed_clients": len(excel_jobs),
         "excel_ok_clients": len(ok_codes),
         "drafts_saved": sum(1 for r in draft_res_map.values() if r.get("status") == "DRAFT_SAVED"),
         "writeback_items": len(writeback_ok),
+        "out_of_window_items": len(out_of_window_df),
         "blocked_items": len(blocked_df),
         "summary_rows": summary_rows,
     }
@@ -1143,14 +1229,20 @@ def _run_interactive_mode(
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    print("=" * 64)
+    today_dt = date.today()
+    weekday_names = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
+    def_start, def_end, def_desc = compute_default_response_window(today_dt)
+
+    print("=" * 68)
     print("  自動製作人工 PI (.xls + .pdf) 並建立 Classic Outlook 草稿")
-    print("=" * 64)
+    print("=" * 68)
+    print(f"  今日日期　　　：{today_dt.isoformat()}（{weekday_names[today_dt.weekday()]}）")
+    print(f"  預設回覆日區間：{def_start.isoformat()} ～ {def_end.isoformat()}（{def_desc}）")
     print(f"  PI 範本資料夾：{pi_weekly_dir}")
     print(f"  客戶設定表　　：{config_xlsx_path.name}")
     print(f"  人工 PI 紀錄表：{default_manual_log.name if default_manual_log else '未設定'}")
     print("  安全機制　　　：僅建立 Outlook 草稿（Drafts），絕不自動寄出")
-    print("-" * 64)
+    print("-" * 68)
 
     # 1. 選取 Backlog 檔案
     try:
@@ -1158,7 +1250,7 @@ def _run_interactive_mode(
     except FileNotFoundError:
         auto_backlog = None
 
-    print("\n[步驟 1/3] 請選擇要處理的 SAP Backlog Excel (.xlsx)：")
+    print("\n[步驟 1/4] 請選擇要處理的 SAP Backlog Excel (.xlsx)：")
     print("  - 直接按 Enter：開啟 Windows 選檔視窗（建議）")
     if auto_backlog:
         print(f"  - 輸入 1 並按 Enter：直接使用本資料夾最新檔（{auto_backlog.name}）")
@@ -1188,7 +1280,7 @@ def _run_interactive_mode(
 
     # 2. 確認人工 PI 紀錄表
     manual_log_path = default_manual_log
-    print("\n[步驟 2/3] 人工 PI 已發送紀錄表確認：")
+    print("\n[步驟 2/4] 人工 PI 已發送紀錄表確認：")
     print(f"  - 直接按 Enter：沿用預設（{manual_log_path.name if manual_log_path else '不使用'}）")
     print("  - 輸入 C 並按 Enter：重新開啟視窗選擇其他紀錄表")
     log_choice = input("請選擇：").strip().upper()
@@ -1198,8 +1290,27 @@ def _run_interactive_mode(
             manual_log_path = picked_log
     print(f"  -> 使用紀錄表：{manual_log_path if manual_log_path else '不使用'}")
 
-    # 3. 確認執行模式
-    print("\n[步驟 3/3] 確認執行模式：")
+    # 3. 確認 Response Date 篩選區間
+    filter_resp = True
+    resp_from_str: str | None = None
+    resp_to_str: str | None = None
+    print(f"\n[步驟 3/4] Response Date 抓取區間確認：")
+    print(f"  - 直接按 Enter：套用預設 {def_start.isoformat()} ～ {def_end.isoformat()}（{def_desc}）")
+    print("  - 輸入 C 並按 Enter：自訂起訖日期（例如國定連假後使用）")
+    print("  - 輸入 ALL 並按 Enter：不限 Response Date（補抓所有未發可發PI）")
+    resp_choice = input("請選擇：").strip().upper()
+    if resp_choice == "ALL":
+        filter_resp = False
+        print("  -> Response Date 區間：不限日期")
+    elif resp_choice == "C":
+        resp_from_str = input(f"  請輸入起始日 YYYY-MM-DD（預設 {def_start.isoformat()}）：").strip() or def_start.isoformat()
+        resp_to_str = input(f"  請輸入結束日 YYYY-MM-DD（預設 {def_end.isoformat()}）：").strip() or def_end.isoformat()
+        print(f"  -> Response Date 區間：{resp_from_str} ～ {resp_to_str}")
+    else:
+        print(f"  -> Response Date 區間：{def_start.isoformat()} ～ {def_end.isoformat()}")
+
+    # 4. 確認執行模式
+    print("\n[步驟 4/4] 確認執行模式：")
     print("  - 直接按 Enter（或輸入 Y）：正式產出 .xls + .pdf 至 PI weekly 並建立 Outlook 草稿")
     print("  - 輸入 T：試跑模式（產檔至本資料夾暫存區，不建 Outlook 草稿）")
     print("  - 輸入 N：取消退出")
@@ -1209,7 +1320,7 @@ def _run_interactive_mode(
         return
 
     is_test = mode == "T"
-    today_tag = date.today().strftime("%Y%m%d")
+    today_tag = today_dt.strftime("%Y%m%d")
     out_dir = (cwd / f"PI產出試跑_{today_tag}") if is_test else None
 
     print("\n正在計算可發 PI 清單、套表產生 PDF 並建立 Outlook 草稿，請稍候...\n")
@@ -1221,14 +1332,18 @@ def _run_interactive_mode(
         output_override_dir=out_dir,
         create_drafts=not is_test,
         email_body_lines=local_cfg.get("email_body_lines") or DEFAULT_EMAIL_BODY_LINES,
+        resp_from_str=resp_from_str,
+        resp_to_str=resp_to_str,
+        filter_response_date=filter_resp,
     )
 
-    print("=" * 64)
+    print("=" * 68)
     print(f"  執行完成（日期：{res['target_date']}）")
+    print(f"  Response Date 篩選：{res['resp_window_desc']}")
     print(f"  待發客戶數：{res['processed_clients']} 家 ｜ 成功產出 XLS+PDF：{res['excel_ok_clients']} 家 ｜ Outlook 草稿：{res['drafts_saved']} 封")
-    print(f"  待回寫核銷筆數：{res['writeback_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
+    print(f"  本批待回寫：{res['writeback_items']} 筆 ｜ 非今日回覆日未納入：{res['out_of_window_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
     print(f"  檢核與回寫報表：{res['summary_xlsx']}")
-    print("-" * 64)
+    print("-" * 68)
     for row in res["summary_rows"]:
         if row["可發PI筆數"] > 0 or "失敗" in row["執行狀態"]:
             print(
@@ -1236,11 +1351,11 @@ def _run_interactive_mode(
                 f"{row['可發PI筆數']} 筆 | {row['總金額']:,.2f} {row['幣別']} | {row['信件主旨']}"
             )
     if res["processed_clients"] == 0:
-        print("  本批啟用的 PDF 客戶皆無新的「逐項可發PI」項次（均已發送或尚缺交期／需改價）。")
+        print("  本批啟用的 PDF 客戶於指定 Response Date 區間內無新的「逐項可發PI」項次。")
     elif not is_test:
         print("\n請開啟 Classic Outlook「草稿匣 (Drafts)」核對信件與 PDF 附件後再寄出，")
         print("寄出後可將檢核報表內「待回寫_人工PI紀錄表」貼回 SharePoint 紀錄表。")
-    print("=" * 64)
+    print("=" * 68)
 
 
 def main() -> None:
@@ -1254,7 +1369,10 @@ def main() -> None:
     parser.add_argument("--pi-weekly-dir", help="PI weekly 範本根目錄路徑（省略時讀取 pi_local_config.json）")
     parser.add_argument("--config-xlsx", help=f"客戶與 Email 設定表路徑（預設：{DEFAULT_CONFIG_XLSX}）")
     parser.add_argument("--config-json", default=DEFAULT_CONFIG_JSON, help=f"本機設定 JSON 路徑（預設：{DEFAULT_CONFIG_JSON}）")
-    parser.add_argument("--date", help="產出日期（YYYY-MM-DD，預設今天）")
+    parser.add_argument("--date", help="產出日期（YYYY-MM-DD，預設今天；同時決定預設前工作日 Response Date 視窗）")
+    parser.add_argument("--resp-from", help="覆寫 Response Date 起始日（YYYY-MM-DD，含當日）")
+    parser.add_argument("--resp-to", help="覆寫 Response Date 結束日（YYYY-MM-DD，含當日）")
+    parser.add_argument("--all-resp-dates", action="store_true", help="不限 Response Date（補抓全部未發可發PI）")
     parser.add_argument("--output-dir", help="將產出的 .xls/.pdf 改存至此測試／暫存目錄（省略時直接存入各客戶 PI weekly 資料夾）")
     parser.add_argument("--clients", nargs="+", help="僅處理指定客戶（可輸入 Customer Code、客戶簡稱或資料夾名）")
     parser.add_argument("--no-draft", action="store_true", help="僅製作 .xls 與 .pdf，不建立 Outlook 草稿")
@@ -1325,11 +1443,15 @@ def main() -> None:
         overwrite=args.overwrite,
         email_body_lines=local_cfg.get("email_body_lines") or DEFAULT_EMAIL_BODY_LINES,
         only_clients=args.clients,
+        resp_from_str=args.resp_from,
+        resp_to_str=args.resp_to,
+        filter_response_date=not args.all_resp_dates,
     )
 
     print(f"=== PI 自動產檔與草稿建立完成（日期：{res['target_date']}） ===")
+    print(f"Response Date 篩選：{res['resp_window_desc']}")
     print(f"待發客戶數：{res['processed_clients']} 家 ｜ 成功產出 Excel+PDF：{res['excel_ok_clients']} 家 ｜ Outlook 草稿建立：{res['drafts_saved']} 封")
-    print(f"本批待回寫核銷筆數：{res['writeback_items']} 筆 ｜ PDF 客戶仍被攔截不可發筆數：{res['blocked_items']} 筆")
+    print(f"本批待回寫：{res['writeback_items']} 筆 ｜ 非今日回覆日未納入：{res['out_of_window_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
     print(f"檢核與回寫報表：{res['summary_xlsx']}")
     for row in res["summary_rows"]:
         if row["可發PI筆數"] > 0 or "失敗" in row["執行狀態"]:
