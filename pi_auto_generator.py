@@ -530,7 +530,6 @@ $results = @()
 $excel = New-Object -ComObject Excel.Application
 $excel.Visible = $false
 $excel.DisplayAlerts = $false
-$excel.ScreenUpdating = $false
 
 try {
     foreach ($job in $payload.jobs) {
@@ -612,7 +611,7 @@ try {
                         $sRow = [int]$lshp.TopLeftCell.Row
                         [System.Windows.Forms.Clipboard]::Clear()
                         $lshp.CopyPicture(1, 2) | Out-Null # xlScreen=1, xlBitmap=2
-                        Start-Sleep -Milliseconds 120
+                        Start-Sleep -Milliseconds 150
                         $clipImg = [System.Windows.Forms.Clipboard]::GetImage()
                         if ($null -ne $clipImg) {
                             $tmpPng = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "pi_sig_$([guid]::NewGuid().ToString('N')).png")
