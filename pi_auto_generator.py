@@ -1006,9 +1006,12 @@ def run_batch_pi_generation(
     # 3. 執行 Excel COM 批次產檔
     excel_res_map: dict[str, dict[str, Any]] = {}
     if excel_jobs:
+        print(f"  [進度 1/3] 已篩出 {len(excel_jobs)} 家待發客戶，開始透過 Excel COM 套表並匯出 PDF（約需 30–60 秒）...", flush=True)
         com_out = _batch_generate_pi_files_via_excel_com(excel_jobs)
         for item in com_out.get("results", []):
             excel_res_map[item["customer_code"]] = item
+        ok_cnt = sum(1 for r in excel_res_map.values() if r.get("status") == "OK")
+        print(f"  [進度 2/3] Excel 套表與 PDF 匯出完成（成功 {ok_cnt}/{len(excel_jobs)} 家）。", flush=True)
 
     # 4. 針對產檔成功且具備收件人的客戶建立 Classic Outlook 草稿
     draft_jobs: list[dict[str, Any]] = []
@@ -1033,6 +1036,7 @@ def run_batch_pi_generation(
 
     draft_res_map: dict[str, dict[str, Any]] = {}
     if draft_jobs:
+        print(f"  [進度 3/3] 正在透過 Classic Outlook 建立 {len(draft_jobs)} 封草稿（含簽名檔與 PDF 附件）...", flush=True)
         d_out = _batch_create_outlook_drafts(draft_jobs, open_drafts=open_drafts)
         for item in d_out.get("results", []):
             draft_res_map[item["customer_code"]] = item

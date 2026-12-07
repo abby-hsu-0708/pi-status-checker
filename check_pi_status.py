@@ -1507,19 +1507,25 @@ def export_report_bytes(result: dict[str, Any]) -> bytes:
 
 
 def find_default_input(base_dir: Path) -> Path:
-    """在指定資料夾中自動尋找 Backlog Excel 檔案（排除已產出的結果檔與紀錄表）。"""
+    """在指定資料夾中自動尋找 Backlog Excel 檔案（排除結果檔、設定表、回寫清單與紀錄表）。"""
+    excluded_keywords = ("_pi判斷結果", "pi產出與回寫清單", "pi自動產檔設定表")
+
+    def _is_valid_candidate(p: Path) -> bool:
+        if p.name.startswith("~$"):
+            return False
+        low = p.stem.lower()
+        return not any(k in low for k in excluded_keywords)
+
     candidates = [
         p
         for p in sorted(base_dir.glob("*.xlsx"), key=lambda x: x.stat().st_mtime, reverse=True)
-        if not p.name.startswith("~$")
-        and "_PI判斷結果" not in p.stem
-        and "backlog" in p.stem.lower()
+        if _is_valid_candidate(p) and "backlog" in p.stem.lower()
     ]
     if not candidates:
         candidates = [
             p
             for p in sorted(base_dir.glob("*.xlsx"), key=lambda x: x.stat().st_mtime, reverse=True)
-            if not p.name.startswith("~$") and "_PI判斷結果" not in p.stem
+            if _is_valid_candidate(p)
         ]
     if not candidates:
         raise FileNotFoundError(f"在 {base_dir} 找不到可處理的 .xlsx 檔案。")
