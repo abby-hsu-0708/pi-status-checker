@@ -74,7 +74,7 @@ def _run_powershell_script(ps_code: str, payload: dict[str, Any] | None = None) 
         ps_file.write_bytes(b"\xef\xbb\xbf" + wrapped.encode("utf-8"))
 
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_file)],
+            ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", str(ps_file)],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -519,8 +519,11 @@ def load_client_directory(config_xlsx_path: Path) -> dict[str, dict[str, str]]:
 
 
 def _batch_generate_pi_files_via_excel_com(jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    """啟動單一 Excel COM 執行個體，批次套表產出 .xls 與 .pdf（保留原格式、Logo 與條款頁）。"""
+    """啟動單一 Excel COM 執行個體，批次套表產出 .xls 與 .pdf（自動永久內嵌連結簽名圖並鎖定簽名位置）。"""
     ps_code = r"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
 $payload = Get-Content -Path $InputJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $results = @()
 
@@ -590,11 +593,57 @@ try {
                 $newCount = $items.Count
                 if ($newCount -le 0) { throw "明細筆數為 0" }
 
-                # 3. 保護明細區下方圖片（如第二頁 Logo）：設為 xlMove (2)，避免插入/刪除列時圖片變形
+                # 3. 將外部連結簽名圖（Type=11 msoLinkedPicture）自動轉為永久內嵌圖片（Type=13 msoPicture），
+                #    避免開啟 .xls 或預覽時出現灰色破圖佔位框；同時記錄簽名圖相對列高偏移以防增刪列後跑位。
+                $sigAnchorBaseTop = [double]$ws.Rows.Item($sigCompanyRow + 1).Top
+                $sigShapeList = @()
+                $linkedShapes = @()
                 foreach ($shp in $ws.Shapes) {
                     try {
-                        if ($shp.TopLeftCell.Row -gt $dataStart) {
+                        if ($shp.Type -eq 11) { $linkedShapes += $shp }
+                    } catch {}
+                }
+                foreach ($lshp in $linkedShapes) {
+                    try {
+                        $sLeft = [double]$lshp.Left
+                        $sTop = [double]$lshp.Top
+                        $sWidth = [double]$lshp.Width
+                        $sHeight = [double]$lshp.Height
+                        $sRow = [int]$lshp.TopLeftCell.Row
+                        [System.Windows.Forms.Clipboard]::Clear()
+                        $lshp.CopyPicture(1, 2) | Out-Null # xlScreen=1, xlBitmap=2
+                        Start-Sleep -Milliseconds 120
+                        $clipImg = [System.Windows.Forms.Clipboard]::GetImage()
+                        if ($null -ne $clipImg) {
+                            $tmpPng = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "pi_sig_$([guid]::NewGuid().ToString('N')).png")
+                            $clipImg.Save($tmpPng, [System.Drawing.Imaging.ImageFormat]::Png)
+                            $clipImg.Dispose()
+                            $lshp.Delete()
+                            $embShp = $ws.Shapes.AddPicture($tmpPng, 0, -1, $sLeft, $sTop, $sWidth, $sHeight)
+                            $embShp.Placement = 2
+                            Remove-Item $tmpPng -Force -ErrorAction SilentlyContinue
+                            if ($sRow -ge ($sigCompanyRow - 1) -and $sRow -le ($sigAuthRow + 1)) {
+                                $sigShapeList += @{ shape = $embShp; offset = ($sTop - $sigAnchorBaseTop); left = $sLeft }
+                            }
+                        }
+                    } catch {}
+                }
+
+                # 保護明細區下方所有圖片（如第二頁 Logo 與已內嵌簽名圖）：設為 xlMove (2)，避免變形
+                foreach ($shp in $ws.Shapes) {
+                    try {
+                        $rIdx = [int]$shp.TopLeftCell.Row
+                        if ($rIdx -gt $dataStart) {
                             $shp.Placement = 2
+                        }
+                        if ($rIdx -ge ($sigCompanyRow - 1) -and $rIdx -le ($sigAuthRow + 1)) {
+                            $alreadyTracked = $false
+                            foreach ($itemTracked in $sigShapeList) {
+                                if ($itemTracked.shape.Name -eq $shp.Name) { $alreadyTracked = $true; break }
+                            }
+                            if (-not $alreadyTracked) {
+                                $sigShapeList += @{ shape = $shp; offset = ([double]$shp.Top - $sigAnchorBaseTop); left = [double]$shp.Left }
+                            }
                         }
                     } catch {}
                 }
@@ -607,6 +656,16 @@ try {
                 } elseif ($newCount -lt $oldCount) {
                     $delStart = $dataStart + $newCount
                     $ws.Range("$($delStart):$($dataEnd)").EntireRow.Delete(-4162) | Out-Null
+                }
+
+                # 4b. 精準校準簽名圖位置至新簽名欄正中，避免增刪多列後簽名跑位
+                $newSigCompanyRow = $sigCompanyRow + ($newCount - $oldCount)
+                $newSigBaseTop = [double]$ws.Rows.Item($newSigCompanyRow + 1).Top
+                foreach ($tracked in $sigShapeList) {
+                    try {
+                        $tracked.shape.Top = $newSigBaseTop + [double]$tracked.offset
+                        $tracked.shape.Left = [double]$tracked.left
+                    } catch {}
                 }
 
                 # 5. 寫入 9 欄明細資料
