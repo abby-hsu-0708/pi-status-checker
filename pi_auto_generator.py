@@ -117,13 +117,14 @@ def find_latest_client_template(client_dir: Path) -> Path | None:
 
 
 def build_target_stem(template_stem: str, target_yyyymmdd: str) -> str:
-    """繼承舊範本檔名前綴並替換為目標日期（YYYYMMDD）。"""
-    if re.search(r"20\d{6}", template_stem):
+    """繼承舊範本檔名前綴並替換為目標日期（YYYYMMDD），同時剝除前版殘留之 _v2 等流水尾碼。"""
+    cleaned = re.sub(r"_v\d+$", "", template_stem, flags=re.IGNORECASE)
+    if re.search(r"20\d{6}", cleaned):
         # 替換最後一組 8 碼日期
-        parts = list(re.finditer(r"20\d{6}", template_stem))
+        parts = list(re.finditer(r"20\d{6}", cleaned))
         last = parts[-1]
-        return template_stem[: last.start()] + target_yyyymmdd + template_stem[last.end() :]
-    return f"{template_stem}_{target_yyyymmdd}"
+        return cleaned[: last.start()] + target_yyyymmdd + cleaned[last.end() :]
+    return f"{cleaned}_{target_yyyymmdd}"
 
 
 def resolve_non_conflicting_paths(
