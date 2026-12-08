@@ -414,6 +414,7 @@ def init_local_config(
         records.append(
             {
                 "啟用自動產檔(Y/N)": enabled,
+                "客戶類型": "一般(逐項)",
                 "Customer Code": code,
                 "客戶簡稱": info["customer"],
                 "Sold-to Name(F)": info["sold_to"],
@@ -432,7 +433,7 @@ def init_local_config(
     ws = wb.active
     ws.title = "客戶設定"
     headers = list(records[0].keys()) if records else [
-        "啟用自動產檔(Y/N)", "Customer Code", "客戶簡稱", "Sold-to Name(F)",
+        "啟用自動產檔(Y/N)", "客戶類型", "Customer Code", "客戶簡稱", "Sold-to Name(F)",
         "PI資料夾名稱", "最新範本參考", "To_Email", "CC_Email", "OP", "來源標記", "備註",
     ]
     ws.append(headers)
@@ -450,16 +451,19 @@ def init_local_config(
             if h == "啟用自動產檔(Y/N)":
                 cell.fill = FILL_OK if rec[h] == "Y" else FILL_WARN
                 cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif h == "客戶類型":
+                cell.alignment = Alignment(horizontal="center", vertical="center")
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(len(records) + 1, 1)}"
-    widths = [18, 15, 16, 30, 18, 28, 44, 34, 10, 22, 42]
+    widths = [18, 18, 15, 16, 30, 18, 28, 44, 34, 10, 22, 42]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
     ws_guide = wb.create_sheet("設定說明")
     guide_rows = [
         ("欄位名稱", "說明"),
-        ("啟用自動產檔(Y/N)", "填入 Y 才會自動製作 PI 與建立 Outlook 草稿；填入 N 則略過該客戶。"),
+        ("啟用自動產檔(Y/N)", "填入 Y 才會自動製作 PI 與建立 Outlook 草稿；填入 N 則不自動產檔。"),
+        ("客戶類型", "「一般(逐項)」搭配啟用=Y 會自動產出 PI 與草稿；「直客(整單提醒)」不自動產檔，但每次執行皆會依整單齊發邏輯檢查並提醒可發 PI 之訂單。"),
         ("Customer Code", "對應 SAP Backlog 的 Sold-to pt 客戶代號（必填，不可重複）。"),
         ("PI資料夾名稱", "對應 PI weekly 資料夾內的子資料夾名稱，程式會自動抓取該夾內最新日期 .xls 範本。"),
         ("To_Email / CC_Email", "多組 Email 請使用半形分號「;」分隔。可隨時手動修改，無須改程式碼。"),
@@ -496,23 +500,28 @@ def init_local_config(
     }
 
 
-def load_client_directory(config_xlsx_path: Path) -> dict[str, dict[str, str]]:
+def load_client_directory(config_xlsx_path: Path) -> dict[str, dict[str, Any]]:
     """讀取本機 PI自動產檔設定表.xlsx，回傳 Customer Code -> 設定字典。"""
     if not config_xlsx_path.exists():
         raise FileNotFoundError(
             f"找不到客戶設定表：{config_xlsx_path}。請先執行 --init-config 建立設定表。"
         )
     df = pd.read_excel(config_xlsx_path, sheet_name="客戶設定")
-    directory: dict[str, dict[str, str]] = {}
+    directory: dict[str, dict[str, Any]] = {}
     for _, r in df.iterrows():
         code = str(r.get("Customer Code", "")).strip()
         if not code or code.lower() == "nan":
             continue
+        raw_type = "" if pd.isna(r.get("客戶類型")) else str(r.get("客戶類型")).strip()
+        client_type = raw_type or "一般(逐項)"
+        is_direct = ("直客" in client_type) or ("整單" in client_type)
         directory[code] = {
             "enabled": str(r.get("啟用自動產檔(Y/N)", "")).strip().upper(),
-            "customer_short": str(r.get("客戶簡稱", "")).strip(),
-            "sold_to_name": str(r.get("Sold-to Name(F)", "")).strip(),
-            "folder_name": str(r.get("PI資料夾名稱", "")).strip(),
+            "client_type": client_type,
+            "is_direct": is_direct,
+            "customer_short": "" if pd.isna(r.get("客戶簡稱")) else str(r.get("客戶簡稱")).strip(),
+            "sold_to_name": "" if pd.isna(r.get("Sold-to Name(F)")) else str(r.get("Sold-to Name(F)")).strip(),
+            "folder_name": "" if pd.isna(r.get("PI資料夾名稱")) else str(r.get("PI資料夾名稱")).strip(),
             "to_email": "" if pd.isna(r.get("To_Email")) else str(r.get("To_Email")).strip(),
             "cc_email": "" if pd.isna(r.get("CC_Email")) else str(r.get("CC_Email")).strip(),
         }
@@ -808,9 +817,11 @@ def _export_batch_summary_workbook(
     writeback_rows: list[dict[str, Any]],
     blocked_df: pd.DataFrame,
     out_of_window_df: pd.DataFrame | None = None,
+    direct_alert_df: pd.DataFrame | None = None,
 ) -> None:
-    """輸出本批產出摘要、待回寫人工 PI 紀錄表清單、未發備查與非今日回覆日清單。"""
+    """輸出本批產出摘要、直客可發PI提醒、待回寫人工 PI 紀錄表清單、非今日回覆日與未發備查。"""
     wb = openpyxl.Workbook()
+    fill_direct = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
 
     # Sheet 1: 本批產出與草稿摘要
     ws1 = wb.active
@@ -839,14 +850,27 @@ def _export_batch_summary_workbook(
                     cell.fill = FILL_OK
                 elif "失敗" in str(val):
                     cell.fill = FILL_ERR
+                elif "直客提醒" in str(val):
+                    cell.fill = fill_direct
                 else:
                     cell.fill = FILL_WARN
     ws1.freeze_panes = "A2"
     ws1.auto_filter.ref = f"A1:{get_column_letter(len(s_cols))}{max(len(summary_rows) + 1, 1)}"
-    for c_idx, w in enumerate([14, 16, 22, 12, 14, 8, 28, 36, 36, 26, 36, 28, 42], start=1):
+    for c_idx, w in enumerate([14, 16, 26, 12, 14, 8, 28, 36, 36, 26, 36, 28, 48], start=1):
         ws1.column_dimensions[get_column_letter(c_idx)].width = w
 
-    # Sheet 2: 待回寫_人工PI紀錄表（前 4 欄完全對齊 SharePoint Backup Backlog 格式）
+    # Sheet 2: 直客_可發PI提醒（不自動產檔，依整單齊發邏輯提醒）
+    ws_direct = wb.create_sheet("直客_可發PI提醒")
+    if direct_alert_df is not None and not direct_alert_df.empty:
+        cps._write_df_to_sheet(
+            ws_direct,
+            direct_alert_df,
+            highlight_cols=[cps.COL_ORDER_RELEASE],
+        )
+    else:
+        ws_direct.append(["本批追蹤之直客目前無可發PI（整單齊發）之訂單"])
+
+    # Sheet 3: 待回寫_人工PI紀錄表（前 4 欄完全對齊 SharePoint Backup Backlog 格式）
     ws2 = wb.create_sheet("待回寫_人工PI紀錄表")
     w_cols = ["for vlookup", "發送日期", "SO", "Item No.", "Customer Code", "客戶簡稱", "Model", "Con Deliv. dat", "Net value"]
     ws2.append(w_cols)
@@ -931,13 +955,27 @@ def run_batch_pi_generation(
 
     directory = load_client_directory(config_xlsx_path)
     enabled_codes = {
-        code for code, cfg in directory.items() if cfg["enabled"] == "Y"
+        code
+        for code, cfg in directory.items()
+        if cfg["enabled"] == "Y" and not cfg.get("is_direct", False)
+    }
+    direct_codes = {
+        code
+        for code, cfg in directory.items()
+        if cfg.get("is_direct", False)
     }
     if only_clients:
         wanted = {c.strip().lower() for c in only_clients}
         enabled_codes = {
             code
             for code in enabled_codes
+            if code.lower() in wanted
+            or directory[code]["customer_short"].lower() in wanted
+            or directory[code]["folder_name"].lower() in wanted
+        }
+        direct_codes = {
+            code
+            for code in direct_codes
             if code.lower() in wanted
             or directory[code]["customer_short"].lower() in wanted
             or directory[code]["folder_name"].lower() in wanted
@@ -1212,6 +1250,166 @@ def run_batch_pi_generation(
             }
         )
 
+    # 5b. 掃描「直客（整單齊發）」可發 PI 清單（僅提醒，絕不自動產檔或建立草稿）
+    direct_alerts: list[dict[str, Any]] = []
+    direct_alert_cols = [
+        c
+        for c in [
+            "Sold-to pt", "Sold-to Name(F)", cps.DEFAULT_ORDER_COL, cps.DEFAULT_ITEM_COL,
+            cps.COL_ORDER_RELEASE, cps.DEFAULT_RESP_COL, cps.DEFAULT_DELIV_COL,
+            "PO No.", "Model", "Material Description", "Order Quantity", "Net value", "Curr.",
+            "本項調價處置", "本項人工PI核銷",
+        ]
+        if c in detail_df.columns
+    ]
+    direct_alert_df = pd.DataFrame(
+        columns=["本批視窗狀態", "整單最新Response Date", "客戶簡稱"] + direct_alert_cols
+    )
+    if direct_codes:
+        direct_can_df = detail_df.loc[
+            (detail_df[cps.COL_ORDER_RELEASE] == cps.RELEASE_CAN_SEND)
+            & (detail_df["_cust_code"].isin(direct_codes))
+        ].copy()
+        if not direct_can_df.empty:
+            direct_can_df["_rd"] = pd.to_datetime(
+                direct_can_df[cps.DEFAULT_RESP_COL], errors="coerce"
+            ).dt.date
+            order_max_rd = direct_can_df.groupby(cps.DEFAULT_ORDER_COL)["_rd"].transform("max")
+
+            def _classify_direct_win(max_d) -> str:
+                if not filter_response_date or win_start is None or win_end is None:
+                    return "符合本批（可發PI）"
+                if pd.isna(max_d):
+                    return "Response Date 空白"
+                if win_start <= max_d <= win_end:
+                    return "符合本批（可發PI）"
+                if max_d >= target_dt:
+                    return "當日回覆（留待明日）"
+                if max_d > win_end:
+                    return f"晚於篩選區間（> {win_end.isoformat()}）"
+                return "前期已湊齊（請確認是否未發或漏登紀錄表）"
+
+            direct_can_df["本批視窗狀態"] = order_max_rd.apply(_classify_direct_win)
+            direct_can_df["整單最新Response Date"] = order_max_rd.apply(
+                lambda d: d.isoformat() if pd.notna(d) else ""
+            )
+            direct_can_df["客戶簡稱"] = direct_can_df["_cust_code"].map(
+                lambda c: directory.get(c, {}).get("customer_short", c)
+            )
+            # 依「符合本批」優先排序，再依客戶、單號、項次升冪
+            direct_can_df["_prio"] = direct_can_df["本批視窗狀態"].map(
+                lambda s: 0 if s == "符合本批（可發PI）" else (1 if "前期" in s else 2)
+            )
+            direct_can_df["_item_num"] = pd.to_numeric(
+                direct_can_df[cps.DEFAULT_ITEM_COL], errors="coerce"
+            ).fillna(10**9)
+            direct_can_df = direct_can_df.sort_values(
+                ["_prio", "_cust_code", cps.DEFAULT_ORDER_COL, "_item_num", cps.DEFAULT_ITEM_COL]
+            )
+            direct_alert_df = direct_can_df[
+                ["本批視窗狀態", "整單最新Response Date", "客戶簡稱"] + direct_alert_cols
+            ].copy()
+
+        for code in sorted(direct_codes):
+            cfg = directory[code]
+            c_sub = (
+                direct_alert_df.loc[
+                    direct_alert_df["Sold-to pt"].astype(str).str.strip() == code
+                ]
+                if not direct_alert_df.empty
+                else pd.DataFrame()
+            )
+            in_win = (
+                c_sub.loc[c_sub["本批視窗狀態"] == "符合本批（可發PI）"]
+                if not c_sub.empty
+                else pd.DataFrame()
+            )
+            earlier = (
+                c_sub.loc[c_sub["本批視窗狀態"].str.contains("前期", na=False)]
+                if not c_sub.empty
+                else pd.DataFrame()
+            )
+            today_wait = (
+                c_sub.loc[c_sub["本批視窗狀態"].str.contains("當日", na=False)]
+                if not c_sub.empty
+                else pd.DataFrame()
+            )
+            in_win_orders = (
+                sorted(in_win[cps.DEFAULT_ORDER_COL].astype(str).str.strip().unique().tolist())
+                if not in_win.empty
+                else []
+            )
+            in_win_val = (
+                float(pd.to_numeric(in_win["Net value"], errors="coerce").sum())
+                if not in_win.empty and "Net value" in in_win.columns
+                else 0.0
+            )
+            in_win_curr = (
+                str(in_win["Curr."].dropna().iloc[0])
+                if not in_win.empty and "Curr." in in_win.columns and in_win["Curr."].notna().any()
+                else ""
+            )
+            alert_info = {
+                "customer_code": code,
+                "customer_short": cfg["customer_short"],
+                "sold_to_name": cfg["sold_to_name"],
+                "in_window_orders": in_win_orders,
+                "in_window_order_count": len(in_win_orders),
+                "in_window_item_count": len(in_win),
+                "in_window_total_val": in_win_val,
+                "curr": in_win_curr,
+                "earlier_order_count": int(earlier[cps.DEFAULT_ORDER_COL].nunique()) if not earlier.empty else 0,
+                "today_wait_order_count": int(today_wait[cps.DEFAULT_ORDER_COL].nunique()) if not today_wait.empty else 0,
+            }
+            direct_alerts.append(alert_info)
+
+            if in_win_orders or alert_info["earlier_order_count"] > 0:
+                note_parts = [f"本批可發 {len(in_win_orders)} 張 SO（{len(in_win)} 筆）"]
+                if in_win_orders:
+                    preview = ", ".join(in_win_orders[:8])
+                    if len(in_win_orders) > 8:
+                        preview += f" 等共 {len(in_win_orders)} 張"
+                    note_parts.append(f"單號：{preview}")
+                if alert_info["earlier_order_count"] > 0:
+                    note_parts.append(f"另前期未核銷 {alert_info['earlier_order_count']} 張")
+                if alert_info["today_wait_order_count"] > 0:
+                    note_parts.append(f"當日回覆留待明日 {alert_info['today_wait_order_count']} 張")
+                summary_rows.append(
+                    {
+                        "Customer Code": code,
+                        "客戶簡稱": cfg["customer_short"],
+                        "執行狀態": "直客提醒（可發PI／不自動產檔）",
+                        "可發PI筆數": len(in_win),
+                        "總金額": in_win_val,
+                        "幣別": in_win_curr,
+                        "使用範本": "",
+                        "產出XLS": "",
+                        "產出PDF": "",
+                        "信件主旨": "",
+                        "To_Email": cfg["to_email"],
+                        "CC_Email": cfg["cc_email"],
+                        "說明": "；".join(note_parts),
+                    }
+                )
+            else:
+                summary_rows.append(
+                    {
+                        "Customer Code": code,
+                        "客戶簡稱": cfg["customer_short"],
+                        "執行狀態": "直客提醒（無可發PI）",
+                        "可發PI筆數": 0,
+                        "總金額": 0.0,
+                        "幣別": "",
+                        "使用範本": "",
+                        "產出XLS": "",
+                        "產出PDF": "",
+                        "信件主旨": "",
+                        "To_Email": cfg["to_email"],
+                        "CC_Email": cfg["cc_email"],
+                        "說明": "直客採整單齊發判斷，本批無可發PI 訂單",
+                    }
+                )
+
     # 只保留產檔成功的待回寫明細
     ok_codes = {c for c, r in excel_res_map.items() if r.get("status") == "OK"}
     writeback_ok = [w for w in writeback_rows if w["Customer Code"] in ok_codes]
@@ -1224,7 +1422,12 @@ def run_batch_pi_generation(
         summary_xlsx = report_dir / f"PI產出與回寫清單_{target_yyyymmdd}_{ts_tag}.xlsx"
 
     _export_batch_summary_workbook(
-        summary_xlsx, summary_rows, writeback_ok, blocked_df, out_of_window_df=out_of_window_df
+        summary_xlsx,
+        summary_rows,
+        writeback_ok,
+        blocked_df,
+        out_of_window_df=out_of_window_df,
+        direct_alert_df=direct_alert_df,
     )
 
     return {
@@ -1238,6 +1441,9 @@ def run_batch_pi_generation(
         "writeback_items": len(writeback_ok),
         "out_of_window_items": len(out_of_window_df),
         "blocked_items": len(blocked_df),
+        "direct_alerts": direct_alerts,
+        "direct_in_window_orders": sum(a["in_window_order_count"] for a in direct_alerts),
+        "direct_in_window_items": sum(a["in_window_item_count"] for a in direct_alerts),
         "summary_rows": summary_rows,
     }
 
@@ -1266,6 +1472,43 @@ $picked = if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileName 
     out = _run_powershell_script(ps_code)
     p = str(out.get("path", "")).strip()
     return Path(p) if p else None
+
+
+def _print_direct_client_alerts(res: dict[str, Any]) -> None:
+    """於終端機顯眼印出直客（整單齊發）可發 PI 提醒清單（僅提醒，不自動產檔）。"""
+    alerts = res.get("direct_alerts") or []
+    if not alerts:
+        return
+    print("-" * 68)
+    print("  [直客可發 PI 提醒] 以下直客採「整單齊發」判斷，僅提醒不自動產檔：")
+    has_any = False
+    for a in alerts:
+        code = a["customer_code"]
+        short = a["customer_short"]
+        cnt_so = a["in_window_order_count"]
+        cnt_it = a["in_window_item_count"]
+        earlier = a["earlier_order_count"]
+        wait = a["today_wait_order_count"]
+        if cnt_so > 0 or earlier > 0:
+            has_any = True
+            orders_str = ", ".join(a["in_window_orders"])
+            extra = []
+            if earlier > 0:
+                extra.append(f"前期未核銷 {earlier} 張")
+            if wait > 0:
+                extra.append(f"當日回覆留待明日 {wait} 張")
+            extra_txt = f"（{'；'.join(extra)}）" if extra else ""
+            print(
+                f"  * [{code} {short}] 本批可發 PI：{cnt_so} 張 SO（{cnt_it} 筆｜"
+                f"{a['in_window_total_val']:,.2f} {a['curr']}）{extra_txt}"
+            )
+            if orders_str:
+                print(f"      -> 可發 Sales Doc.：{orders_str}")
+        else:
+            wait_txt = f"（另有當日回覆留待明日 {wait} 張）" if wait > 0 else ""
+            print(f"  - [{code} {short}] 本批無可發 PI 訂單{wait_txt}")
+    if has_any:
+        print("  （詳細項次已整理於報表之「直客_可發PI提醒」工作表）")
 
 
 def _run_interactive_mode(
@@ -1397,6 +1640,8 @@ def _run_interactive_mode(
     print(f"  檢核與回寫報表：{res['summary_xlsx']}")
     print("-" * 68)
     for row in res["summary_rows"]:
+        if "直客提醒" in str(row.get("執行狀態", "")):
+            continue
         if row["可發PI筆數"] > 0 or "失敗" in row["執行狀態"]:
             print(
                 f"  - [{row['Customer Code']} {row['客戶簡稱']}] {row['執行狀態']} | "
@@ -1407,6 +1652,7 @@ def _run_interactive_mode(
     elif not is_test:
         print("\n請開啟 Classic Outlook「草稿匣 (Drafts)」核對信件與 PDF 附件後再寄出，")
         print("寄出後可將檢核報表內「待回寫_人工PI紀錄表」貼回 SharePoint 紀錄表。")
+    _print_direct_client_alerts(res)
     print("=" * 68)
 
 
@@ -1506,8 +1752,11 @@ def main() -> None:
     print(f"本批待回寫：{res['writeback_items']} 筆 ｜ 非今日回覆日未納入：{res['out_of_window_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
     print(f"檢核與回寫報表：{res['summary_xlsx']}")
     for row in res["summary_rows"]:
+        if "直客提醒" in str(row.get("執行狀態", "")):
+            continue
         if row["可發PI筆數"] > 0 or "失敗" in row["執行狀態"]:
             print(f"  - [{row['Customer Code']} {row['客戶簡稱']}] {row['執行狀態']} | {row['可發PI筆數']} 筆 | {row['總金額']:,.2f} {row['幣別']} | {row['信件主旨']}")
+    _print_direct_client_alerts(res)
 
 
 if __name__ == "__main__":
