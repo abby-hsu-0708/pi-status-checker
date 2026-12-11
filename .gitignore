@@ -12,6 +12,7 @@ __pycache__/
 ~$*.xlsx
 ~$*.xls
 pi_local_config.json
+pi_blocked_history.json
 PI產出*/
 .env
 .streamlit/secrets.toml

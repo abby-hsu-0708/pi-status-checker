@@ -31,6 +31,7 @@ import check_pi_status as cps
 
 DEFAULT_CONFIG_JSON = "pi_local_config.json"
 DEFAULT_CONFIG_XLSX = "PI自動產檔設定表.xlsx"
+DEFAULT_BLOCKED_HISTORY_JSON = "pi_blocked_history.json"
 
 DEFAULT_EMAIL_BODY_LINES = [
     "Dear all,",
@@ -872,7 +873,7 @@ def _export_batch_summary_workbook(
 
     # Sheet 3: 待回寫_人工PI紀錄表（前 4 欄完全對齊 SharePoint Backup Backlog 格式）
     ws2 = wb.create_sheet("待回寫_人工PI紀錄表")
-    w_cols = ["for vlookup", "發送日期", "SO", "Item No.", "Customer Code", "客戶簡稱", "Model", "Con Deliv. dat", "Net value"]
+    w_cols = ["for vlookup", "發送日期", "SO", "Item No.", "Customer Code", "客戶簡稱", "Model", "Con Deliv. dat", "Net value", "納入來源"]
     ws2.append(w_cols)
     for c in range(1, len(w_cols) + 1):
         cell = ws2.cell(1, c)
@@ -887,9 +888,12 @@ def _export_batch_summary_workbook(
             cell.border = BORDER_CELL
             if col == "Net value" and isinstance(val, (int, float)):
                 cell.number_format = "#,##0.00"
+            if col == "納入來源" and "解鎖" in str(val):
+                cell.font = FONT_BOLD
+                cell.fill = FILL_WARN
     ws2.freeze_panes = "A2"
     ws2.auto_filter.ref = f"A1:{get_column_letter(len(w_cols))}{max(len(writeback_rows) + 1, 1)}"
-    for c_idx, w in enumerate([16, 13, 12, 10, 14, 16, 28, 14, 14], start=1):
+    for c_idx, w in enumerate([16, 13, 12, 10, 14, 16, 28, 14, 14, 28], start=1):
         ws2.column_dimensions[get_column_letter(c_idx)].width = w
 
     # Sheet 3: 非今日回覆日_未納入本批（可發PI 但 Response Date 不在本批區間，方便檢核是否漏登或留待明日）
@@ -917,6 +921,51 @@ def _export_batch_summary_workbook(
     wb.save(output_path)
 
 
+def _make_item_key(so_val: Any, item_val: Any) -> str:
+    """正規化 (Sales Doc., Item) 為穩定唯一鍵，避免前導零或 .0 造成比對失誤。"""
+    if pd.isna(so_val) or pd.isna(item_val):
+        return ""
+    so_s = str(so_val).strip().removesuffix(".0")
+    it_s = str(item_val).strip().removesuffix(".0")
+    if it_s.isdigit():
+        it_s = str(int(it_s))
+    return f"{so_s}|{it_s}" if (so_s and it_s) else ""
+
+
+def _is_price_or_quote_block(price_action: Any, block_reason: Any) -> bool:
+    """判斷該項次是否因「價格調整」或「報價效期」而被攔截（排除單純缺交期）。"""
+    act = "" if pd.isna(price_action) else str(price_action).strip()
+    rsn = "" if pd.isna(block_reason) else str(block_reason).strip()
+    if act in (cps.ACTION_REPRICE, cps.ACTION_EXTEND_OR_REPRICE):
+        return True
+    for kw in ("需改新價", "需延長報價效期", "待查報價效期"):
+        if kw in rsn or kw in act:
+            return True
+    return False
+
+
+def _load_blocked_history(history_path: Path) -> dict[str, Any]:
+    """讀取本機歷史價格／報價效期攔截清單（pi_blocked_history.json）。"""
+    if not history_path.exists():
+        return {"updated_at": "", "records": {}}
+    try:
+        raw = json.loads(history_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("records"), dict):
+            return raw
+    except Exception:
+        pass
+    return {"updated_at": "", "records": {}}
+
+
+def _save_blocked_history(history_path: Path, data: dict[str, Any]) -> None:
+    """寫回本機歷史價格／報價效期攔截清單。"""
+    data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    history_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
 def run_batch_pi_generation(
     backlog_path: Path,
     pi_weekly_dir: Path,
@@ -932,11 +981,18 @@ def run_batch_pi_generation(
     resp_from_str: str | None = None,
     resp_to_str: str | None = None,
     filter_response_date: bool = True,
+    blocked_history_path: Path | None = None,
 ) -> dict[str, Any]:
-    """端對端執行：篩選逐項可發 PI（含前工作日 Response Date 視窗）→ 套表產製 PDF → 建立 Outlook 草稿 → 產出回寫清單。"""
+    """端對端執行：篩選逐項可發 PI（含前工作日視窗與前期價格／效期解鎖）→ 套表產製 PDF → 建立 Outlook 草稿 → 產出回寫清單。"""
     target_dt = date.fromisoformat(target_date_str) if target_date_str else date.today()
     target_yyyymmdd = target_dt.strftime("%Y%m%d")
     target_iso = target_dt.strftime("%Y-%m-%d")
+    history_path = blocked_history_path or (config_xlsx_path.parent / DEFAULT_BLOCKED_HISTORY_JSON)
+    blocked_history = _load_blocked_history(history_path)
+    history_records: dict[str, dict[str, Any]] = blocked_history.setdefault("records", {})
+    prev_blocked_keys = {
+        k for k, rec in history_records.items() if isinstance(rec, dict) and rec.get("status") == "blocked"
+    }
 
     # 決定 Response Date 篩選區間
     if filter_response_date:
@@ -991,12 +1047,16 @@ def run_batch_pi_generation(
         raise ValueError("Backlog 報表缺少「Sold-to pt」客戶代號欄位，無法對應客戶資料夾。")
 
     detail_df["_cust_code"] = detail_df["Sold-to pt"].astype(str).str.strip()
+    detail_df["_item_key"] = [
+        _make_item_key(so_v, it_v)
+        for so_v, it_v in zip(detail_df[cps.DEFAULT_ORDER_COL], detail_df[cps.DEFAULT_ITEM_COL])
+    ]
     all_can_send_df = detail_df.loc[
         (detail_df[cps.COL_ITEM_RELEASE] == cps.RELEASE_CAN_SEND)
         & (detail_df["_cust_code"].isin(enabled_codes))
     ].copy()
 
-    # 1b. 套用 Response Date 視窗篩選（預設週一抓上週五～週日，週二～週五僅抓前一日，一律不含當日）
+    # 1b. 套用 Response Date 視窗篩選 + 方案 A 前期價格／效期解鎖自動納管
     audit_cols = [
         c
         for c in [
@@ -1007,11 +1067,43 @@ def run_batch_pi_generation(
         ]
         if c in detail_df.columns
     ]
+    auto_pi_cutoff_dt = date.fromisoformat(cps.DEFAULT_AUTO_PI_STOP_DATE)
     if filter_response_date and win_start is not None and win_end is not None:
         resp_dates = pd.to_datetime(all_can_send_df[cps.DEFAULT_RESP_COL], errors="coerce").dt.date
+        if "Pricing Date" in all_can_send_df.columns:
+            pricing_dates = pd.to_datetime(all_can_send_df["Pricing Date"], errors="coerce").dt.date
+        else:
+            pricing_dates = pd.Series([pd.NaT] * len(all_can_send_df), index=all_can_send_df.index)
+
         in_win_mask = resp_dates.notna() & (resp_dates >= win_start) & (resp_dates <= win_end)
-        can_send_df = all_can_send_df.loc[in_win_mask].copy()
-        out_of_window_df = all_can_send_df.loc[~in_win_mask, audit_cols].copy()
+        not_today_mask = resp_dates.isna() | (resp_dates < target_dt)
+        # 規則 A1：先前曾被價格／報價效期攔截，今日轉為可發PI（且非今日新回覆）
+        unlocked_hist_mask = (~in_win_mask) & not_today_mask & all_can_send_df["_item_key"].isin(prev_blocked_keys)
+        # 規則 A2：冷啟動防漏，Response Date 早於視窗（>= 12/1）但 Pricing Date 落於前工作日視窗內
+        unlocked_pricing_mask = (
+            (~in_win_mask)
+            & (~unlocked_hist_mask)
+            & resp_dates.notna()
+            & (resp_dates >= auto_pi_cutoff_dt)
+            & (resp_dates < win_start)
+            & pricing_dates.notna()
+            & (pricing_dates >= win_start)
+            & (pricing_dates <= win_end)
+        )
+
+        include_mask = in_win_mask | unlocked_hist_mask | unlocked_pricing_mask
+        can_send_df = all_can_send_df.loc[include_mask].copy()
+        source_labels: list[str] = []
+        for idx in can_send_df.index:
+            if bool(in_win_mask.loc[idx]):
+                source_labels.append("前工作日回單")
+            elif bool(unlocked_hist_mask.loc[idx]):
+                source_labels.append("前期價格／效期解鎖")
+            else:
+                source_labels.append("前工作日改價解鎖(Pricing Date)")
+        can_send_df["_include_source"] = source_labels
+
+        out_of_window_df = all_can_send_df.loc[~include_mask, audit_cols].copy()
         if not out_of_window_df.empty:
             out_rd = pd.to_datetime(out_of_window_df[cps.DEFAULT_RESP_COL], errors="coerce").dt.date
 
@@ -1019,7 +1111,7 @@ def run_batch_pi_generation(
                 if pd.isna(d_val):
                     return "Response Date 空白"
                 if d_val >= target_dt:
-                    return f"當日(含以後)回覆（留待下個工作日發送）"
+                    return "當日(含以後)回覆（留待下個工作日發送）"
                 if d_val > win_end:
                     return f"晚於篩選區間（> {win_end.isoformat()}）"
                 return f"早於本批區間（< {win_start.isoformat()}，請確認是否已發或漏登紀錄表）"
@@ -1027,6 +1119,7 @@ def run_batch_pi_generation(
             out_of_window_df.insert(0, "未納入本批原因", out_rd.apply(_classify_out_reason))
     else:
         can_send_df = all_can_send_df.copy()
+        can_send_df["_include_source"] = "不限日期（全部未發可發PI）"
         out_of_window_df = pd.DataFrame(columns=["未納入本批原因"] + audit_cols)
 
     blocked_cols = [
@@ -1151,6 +1244,7 @@ def run_batch_pi_generation(
                     "Model": "" if pd.isna(r.get("Model")) else str(r.get("Model")).strip(),
                     "Con Deliv. dat": deliv_iso,
                     "Net value": net_val,
+                    "納入來源": str(r.get("_include_source", "前工作日回單")),
                 }
             )
 
@@ -1274,22 +1368,50 @@ def run_batch_pi_generation(
             direct_can_df["_rd"] = pd.to_datetime(
                 direct_can_df[cps.DEFAULT_RESP_COL], errors="coerce"
             ).dt.date
+            if "Pricing Date" in direct_can_df.columns:
+                direct_can_df["_pd"] = pd.to_datetime(
+                    direct_can_df["Pricing Date"], errors="coerce"
+                ).dt.date
+            else:
+                direct_can_df["_pd"] = pd.NaT
             order_max_rd = direct_can_df.groupby(cps.DEFAULT_ORDER_COL)["_rd"].transform("max")
+            order_has_hist_unlock = direct_can_df["_item_key"].isin(prev_blocked_keys).groupby(
+                direct_can_df[cps.DEFAULT_ORDER_COL]
+            ).transform("any")
+            if filter_response_date and win_start is not None and win_end is not None:
+                order_has_pricing_unlock = (
+                    direct_can_df["_pd"].notna()
+                    & (direct_can_df["_pd"] >= win_start)
+                    & (direct_can_df["_pd"] <= win_end)
+                ).groupby(direct_can_df[cps.DEFAULT_ORDER_COL]).transform("any")
+            else:
+                order_has_pricing_unlock = pd.Series([False] * len(direct_can_df), index=direct_can_df.index)
 
-            def _classify_direct_win(max_d) -> str:
+            direct_win_statuses: list[str] = []
+            for idx in direct_can_df.index:
+                max_d = order_max_rd.loc[idx]
                 if not filter_response_date or win_start is None or win_end is None:
-                    return "符合本批（可發PI）"
-                if pd.isna(max_d):
-                    return "Response Date 空白"
-                if win_start <= max_d <= win_end:
-                    return "符合本批（可發PI）"
-                if max_d >= target_dt:
-                    return "當日回覆（留待明日）"
-                if max_d > win_end:
-                    return f"晚於篩選區間（> {win_end.isoformat()}）"
-                return "前期已湊齊（請確認是否未發或漏登紀錄表）"
+                    direct_win_statuses.append("符合本批（可發PI）")
+                elif pd.isna(max_d):
+                    direct_win_statuses.append(
+                        "符合本批（前期價格／效期解鎖）"
+                        if bool(order_has_hist_unlock.loc[idx])
+                        else "Response Date 空白"
+                    )
+                elif win_start <= max_d <= win_end:
+                    direct_win_statuses.append("符合本批（可發PI）")
+                elif max_d >= target_dt:
+                    direct_win_statuses.append("當日回覆（留待明日）")
+                elif bool(order_has_hist_unlock.loc[idx]) or (
+                    max_d >= auto_pi_cutoff_dt and bool(order_has_pricing_unlock.loc[idx])
+                ):
+                    direct_win_statuses.append("符合本批（前期價格／效期解鎖）")
+                elif max_d > win_end:
+                    direct_win_statuses.append(f"晚於篩選區間（> {win_end.isoformat()}）")
+                else:
+                    direct_win_statuses.append("前期已湊齊（請確認是否未發或漏登紀錄表）")
 
-            direct_can_df["本批視窗狀態"] = order_max_rd.apply(_classify_direct_win)
+            direct_can_df["本批視窗狀態"] = direct_win_statuses
             direct_can_df["整單最新Response Date"] = order_max_rd.apply(
                 lambda d: d.isoformat() if pd.notna(d) else ""
             )
@@ -1298,7 +1420,7 @@ def run_batch_pi_generation(
             )
             # 依「符合本批」優先排序，再依客戶、單號、項次升冪
             direct_can_df["_prio"] = direct_can_df["本批視窗狀態"].map(
-                lambda s: 0 if s == "符合本批（可發PI）" else (1 if "前期" in s else 2)
+                lambda s: 0 if str(s).startswith("符合本批") else (1 if "前期已湊齊" in str(s) else 2)
             )
             direct_can_df["_item_num"] = pd.to_numeric(
                 direct_can_df[cps.DEFAULT_ITEM_COL], errors="coerce"
@@ -1320,12 +1442,12 @@ def run_batch_pi_generation(
                 else pd.DataFrame()
             )
             in_win = (
-                c_sub.loc[c_sub["本批視窗狀態"] == "符合本批（可發PI）"]
+                c_sub.loc[c_sub["本批視窗狀態"].str.startswith("符合本批", na=False)]
                 if not c_sub.empty
                 else pd.DataFrame()
             )
             earlier = (
-                c_sub.loc[c_sub["本批視窗狀態"].str.contains("前期", na=False)]
+                c_sub.loc[c_sub["本批視窗狀態"].str.contains("前期已湊齊", na=False)]
                 if not c_sub.empty
                 else pd.DataFrame()
             )
@@ -1413,6 +1535,41 @@ def run_batch_pi_generation(
     # 只保留產檔成功的待回寫明細
     ok_codes = {c for c, r in excel_res_map.items() if r.get("status") == "OK"}
     writeback_ok = [w for w in writeback_rows if w["Customer Code"] in ok_codes]
+    unlocked_ok = [w for w in writeback_ok if "解鎖" in str(w.get("納入來源", ""))]
+    released_ok_keys = {_make_item_key(w["SO"], w["Item No."]) for w in writeback_ok}
+
+    # 6. 更新本機「歷史價格／報價效期攔截清單」（僅正式模式寫回，試跑模式不汙染正式紀錄）
+    tracked_codes = enabled_codes | direct_codes
+    managed_df = detail_df.loc[detail_df["_cust_code"].isin(tracked_codes)]
+    for _, row in managed_df.iterrows():
+        k = row["_item_key"]
+        if not k:
+            continue
+        rel_status = str(row.get(cps.COL_ITEM_RELEASE, "")).strip()
+        price_act = row.get("本項調價處置", "")
+        blk_reason = row.get(cps.COL_ITEM_BLOCK_REASON, "")
+        if rel_status == cps.RELEASE_BLOCKED and _is_price_or_quote_block(price_act, blk_reason):
+            old_rec = history_records.get(k) if isinstance(history_records.get(k), dict) else {}
+            history_records[k] = {
+                "so": str(row.get(cps.DEFAULT_ORDER_COL, "")).strip().removesuffix(".0"),
+                "item": str(row.get(cps.DEFAULT_ITEM_COL, "")).strip().removesuffix(".0"),
+                "customer_code": str(row["_cust_code"]),
+                "first_blocked_date": old_rec.get("first_blocked_date") or target_iso,
+                "last_blocked_date": target_iso,
+                "price_action": "" if pd.isna(price_act) else str(price_act).strip(),
+                "block_reason": "" if pd.isna(blk_reason) else str(blk_reason).strip(),
+                "status": "blocked",
+            }
+        elif k in history_records and isinstance(history_records[k], dict):
+            if (k in released_ok_keys) or ("已發" in rel_status):
+                history_records[k]["status"] = "released"
+                history_records[k]["released_date"] = target_iso
+
+    tracked_blocked_count = sum(
+        1 for rec in history_records.values() if isinstance(rec, dict) and rec.get("status") == "blocked"
+    )
+    if output_override_dir is None:
+        _save_blocked_history(history_path, blocked_history)
 
     report_dir = output_override_dir if output_override_dir else backlog_path.parent
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -1439,6 +1596,10 @@ def run_batch_pi_generation(
         "excel_ok_clients": len(ok_codes),
         "drafts_saved": sum(1 for r in draft_res_map.values() if r.get("status") == "DRAFT_SAVED"),
         "writeback_items": len(writeback_ok),
+        "unlocked_items": len(unlocked_ok),
+        "unlocked_list": unlocked_ok,
+        "tracked_blocked_count": tracked_blocked_count,
+        "blocked_history_path": str(history_path),
         "out_of_window_items": len(out_of_window_df),
         "blocked_items": len(blocked_df),
         "direct_alerts": direct_alerts,
@@ -1472,6 +1633,20 @@ $picked = if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileName 
     out = _run_powershell_script(ps_code)
     p = str(out.get("path", "")).strip()
     return Path(p) if p else None
+
+
+def _print_unlocked_items(res: dict[str, Any]) -> None:
+    """於終端機列出本批因「前期價格／效期解鎖」而跨日期自動補納之項次。"""
+    unlocked = res.get("unlocked_list") or []
+    if not unlocked:
+        return
+    print("-" * 68)
+    print(f"  [前期價格／效期解鎖補納] 本批自動補入 {len(unlocked)} 筆先前被價格或報價效期攔截之項次：")
+    for w in unlocked:
+        print(
+            f"  + [{w['Customer Code']} {w['客戶簡稱']}] SO {w['SO']} / Item {w['Item No.']} | "
+            f"{w['Model']} | {w['Net value']:,.2f} | {w['納入來源']}"
+        )
 
 
 def _print_direct_client_alerts(res: dict[str, Any]) -> None:
@@ -1636,7 +1811,8 @@ def _run_interactive_mode(
     print(f"  執行完成（日期：{res['target_date']}）")
     print(f"  Response Date 篩選：{res['resp_window_desc']}")
     print(f"  待發客戶數：{res['processed_clients']} 家 ｜ 成功產出 XLS+PDF：{res['excel_ok_clients']} 家 ｜ Outlook 草稿：{res['drafts_saved']} 封")
-    print(f"  本批待回寫：{res['writeback_items']} 筆 ｜ 非今日回覆日未納入：{res['out_of_window_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
+    print(f"  本批待回寫：{res['writeback_items']} 筆（含價格／效期解鎖 {res.get('unlocked_items', 0)} 筆）｜ 非今日回覆日未納入：{res['out_of_window_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
+    print(f"  歷史價格／效期追蹤中：{res.get('tracked_blocked_count', 0)} 筆（下次解鎖將自動補發）")
     print(f"  檢核與回寫報表：{res['summary_xlsx']}")
     print("-" * 68)
     for row in res["summary_rows"]:
@@ -1652,6 +1828,7 @@ def _run_interactive_mode(
     elif not is_test:
         print("\n請開啟 Classic Outlook「草稿匣 (Drafts)」核對信件與 PDF 附件後再寄出，")
         print("寄出後可將檢核報表內「待回寫_人工PI紀錄表」貼回 SharePoint 紀錄表。")
+    _print_unlocked_items(res)
     _print_direct_client_alerts(res)
     print("=" * 68)
 
@@ -1749,13 +1926,15 @@ def main() -> None:
     print(f"=== PI 自動產檔與草稿建立完成（日期：{res['target_date']}） ===")
     print(f"Response Date 篩選：{res['resp_window_desc']}")
     print(f"待發客戶數：{res['processed_clients']} 家 ｜ 成功產出 Excel+PDF：{res['excel_ok_clients']} 家 ｜ Outlook 草稿建立：{res['drafts_saved']} 封")
-    print(f"本批待回寫：{res['writeback_items']} 筆 ｜ 非今日回覆日未納入：{res['out_of_window_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
+    print(f"本批待回寫：{res['writeback_items']} 筆（含價格／效期解鎖 {res.get('unlocked_items', 0)} 筆）｜ 非今日回覆日未納入：{res['out_of_window_items']} 筆 ｜ 仍被攔截不可發：{res['blocked_items']} 筆")
+    print(f"歷史價格／效期追蹤中：{res.get('tracked_blocked_count', 0)} 筆（下次解鎖將自動補發）")
     print(f"檢核與回寫報表：{res['summary_xlsx']}")
     for row in res["summary_rows"]:
         if "直客提醒" in str(row.get("執行狀態", "")):
             continue
         if row["可發PI筆數"] > 0 or "失敗" in row["執行狀態"]:
             print(f"  - [{row['Customer Code']} {row['客戶簡稱']}] {row['執行狀態']} | {row['可發PI筆數']} 筆 | {row['總金額']:,.2f} {row['幣別']} | {row['信件主旨']}")
+    _print_unlocked_items(res)
     _print_direct_client_alerts(res)
 
 
